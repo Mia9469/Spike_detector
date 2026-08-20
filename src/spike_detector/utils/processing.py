@@ -58,37 +58,54 @@ def detrend_trace(trace, fs, window_sec=0.05, percentile=20):
 
 
 def butter_bandpass(lowcut, highcut, fs, order=3):
-    nyq = 0.5 * fs
-    if lowcut is None and highcut is None:
-        return None
-
-    def _norm(val):
+    def _cutoff_hz(val, name):
         if val is None:
             return None
         try:
             v = float(val)
-        except Exception:
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'{name} cutoff must be a finite number') from exc
+        if not np.isfinite(v):
+            raise ValueError(f'{name} cutoff must be a finite number')
+        if v <= 0.0:
             return None
-        if not np.isfinite(v) or v <= 0.0:
-            return None
-        return v / float(nyq)
+        return v
 
-    low_n = _norm(lowcut)
-    high_n = _norm(highcut)
-    if low_n is None and high_n is None:
+    low_hz = _cutoff_hz(lowcut, 'Low')
+    high_hz = _cutoff_hz(highcut, 'High')
+
+    # A value at or below zero disables that side of the filter. Passing the
+    # trace through unchanged is valid only when both sides are disabled.
+    if low_hz is None and high_hz is None:
         return None
-    if high_n is not None and high_n >= 1.0:
-        high_n = 1.0 - 1e-3
-    if low_n is not None and high_n is not None and low_n >= high_n:
-        return None
+
+    try:
+        fs_hz = float(fs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Sampling frequency must be a finite positive number') from exc
+    if not np.isfinite(fs_hz) or fs_hz <= 0.0:
+        raise ValueError('Sampling frequency must be a finite positive number')
+
+    nyq = 0.5 * fs_hz
+    if low_hz is not None and low_hz >= nyq:
+        raise ValueError(f'Low cutoff ({low_hz:g} Hz) must be below Nyquist ({nyq:g} Hz)')
+    if high_hz is not None and high_hz >= nyq:
+        raise ValueError(f'High cutoff ({high_hz:g} Hz) must be below Nyquist ({nyq:g} Hz)')
+    if low_hz is not None and high_hz is not None and low_hz >= high_hz:
+        raise ValueError(
+            f'Low cutoff ({low_hz:g} Hz) must be lower than high cutoff ({high_hz:g} Hz)'
+        )
+
+    low_n = None if low_hz is None else low_hz / nyq
+    high_n = None if high_hz is None else high_hz / nyq
     try:
         if low_n is None:
             return butter(order, high_n, btype='low', output='sos')
         if high_n is None:
             return butter(order, low_n, btype='high', output='sos')
         return butter(order, [low_n, high_n], btype='band', output='sos')
-    except ValueError:
-        return None
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'Invalid Butterworth filter configuration: {exc}') from exc
 
 
 def apply_filter(trace, fs, low=None, high=None, order=3):
@@ -289,11 +306,22 @@ def _compute_llr_from_template_bank(trace, template_bank, fs_bank, fs, force_pea
     sigma_noise = max(abs(sigma_noise), 1e-9)
 
     n_templates = int(stack.shape[0])
-    if n_templates > 9:
-        sigma_signal = np.nanstd(stack, axis=0, ddof=1)
+    if n_templates > 1:
+        between_template_var = np.nanvar(stack, axis=0, ddof=1)
     else:
-        sigma_signal = np.full(mu_signal.shape, sigma_noise, dtype=float)
-    sigma_signal = np.maximum(np.asarray(sigma_signal, dtype=float), max(1e-9, sigma_noise * 1e-3))
+        between_template_var = np.zeros(mu_signal.shape, dtype=float)
+    between_template_var = np.nan_to_num(
+        np.asarray(between_template_var, dtype=float),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    between_template_var = np.maximum(between_template_var, 0.0)
+    # Templates describe biological/morphological variability, while target
+    # trace noise remains present for every observation. Adding the variances
+    # removes the former discontinuous 9-versus-10-template branch and keeps
+    # identical template banks at the target trace's noise floor.
+    sigma_signal = np.sqrt((sigma_noise * sigma_noise) + between_template_var)
 
     return _llr_probability_vector(x, mu_signal, sigma_signal, mu_noise, sigma_noise)
 
@@ -451,7 +479,20 @@ def process_cell_template_matching(raw_trace, fs,
     global_sigma = estimate_noise_mad(detrended)
 
     sim_fs = float(max(float(fs), TEMPLATE_TARGET_FS))
-    cs_base = apply_filter(detr_for_detection_cs, fs, low=cs_low_cut, high=cs_high_cut, order=cs_order)
+    cs_has_templates = template_cs_bank is not None and len(template_cs_bank) > 0
+    if cs_has_templates:
+        cs_base = apply_filter(
+            detr_for_detection_cs,
+            fs,
+            low=cs_low_cut,
+            high=cs_high_cut,
+            order=cs_order,
+        )
+    else:
+        # A missing template bank means this channel was not run.  Do not
+        # validate or apply an unrelated channel's filter, since that can block
+        # a valid single-channel template analysis at a lower sampling rate.
+        cs_base = np.zeros_like(detr_for_detection_cs, dtype=float)
     cs_base_sim = _resample_trace_to_fs(cs_base, fs, sim_fs)
     if bool(parallel_match):
         cs_banks = _build_parallel_template_banks(template_cs_bank, template_cs_fs_bank, sim_fs,
@@ -480,7 +521,6 @@ def process_cell_template_matching(raw_trace, fs,
         cs_trace_sim = _compute_llr_from_template_bank(cs_base_sim, template_cs_bank, template_cs_fs_bank, sim_fs, force_peak_positive=bool(negative_going))
     sigma_cs = estimate_noise_mad(cs_trace_sim)
     cs_dist = max(1, int((cs_min_dist_ms / 1000.0) * sim_fs))
-    cs_has_templates = template_cs_bank is not None and len(template_cs_bank) > 0
     if cs_has_templates:
         cs_threshold_used = float(cs_thresh_sigma * sigma_cs)
         cs_candidates_sim, _ = find_peaks(cs_trace_sim, height=cs_threshold_used, distance=cs_dist)
@@ -510,7 +550,17 @@ def process_cell_template_matching(raw_trace, fs,
     else:
         cs_peaks = np.array([], dtype=int)
 
-    ss_base = apply_filter(detr_for_detection_ss, fs, low=ss_low_cut, high=ss_high_cut, order=ss_order)
+    ss_has_templates = template_ss_bank is not None and len(template_ss_bank) > 0
+    if ss_has_templates:
+        ss_base = apply_filter(
+            detr_for_detection_ss,
+            fs,
+            low=ss_low_cut,
+            high=ss_high_cut,
+            order=ss_order,
+        )
+    else:
+        ss_base = np.zeros_like(detr_for_detection_ss, dtype=float)
     ss_base_sim = _resample_trace_to_fs(ss_base, fs, sim_fs)
     ss_base_clean_sim = ss_base_sim.copy()
     blank_samples = max(0, int((ss_blank_ms / 1000.0) * sim_fs))
@@ -547,7 +597,6 @@ def process_cell_template_matching(raw_trace, fs,
 
     sigma_ss = estimate_noise_mad(ss_trace_sim)
     ss_dist = max(1, int((ss_min_dist_ms / 1000.0) * sim_fs))
-    ss_has_templates = template_ss_bank is not None and len(template_ss_bank) > 0
     if ss_has_templates:
         ss_threshold_used = float(ss_thresh_sigma * sigma_ss)
         ss_candidates_sim, _ = find_peaks(ss_trace_sim, height=ss_threshold_used, distance=ss_dist)
@@ -596,6 +645,10 @@ def process_cell_template_matching(raw_trace, fs,
         'cs_min_fwhm_ms_used': float(cs_min_fwhm_ms),
         'cs_threshold_used': cs_threshold_used,
         'ss_threshold_used': ss_threshold_used,
+        'cs_detection_attempted': bool(cs_has_templates),
+        'ss_detection_attempted': bool(ss_has_templates),
+        'cs_detection_status': 'completed' if cs_has_templates else 'not_attempted_missing_template',
+        'ss_detection_status': 'completed' if ss_has_templates else 'not_attempted_missing_template',
         'cs_similarity_trace': cs_similarity_trace,
         'ss_similarity_trace': ss_similarity_trace,
     }
@@ -610,7 +663,8 @@ def process_cell_simple(raw_trace, fs, negative_going=True,
                         pre_detrended_cs=None, pre_detrended_ss=None,
                         initial_blank_ms=0.0, cs_order=3, ss_order=3,
                         local_baseline=False, local_baseline_cs_ms=200.0,
-                        local_baseline_ss_ms=50.0):
+                        local_baseline_ss_ms=50.0,
+                        detect_cs=True, detect_ss=True):
     working = raw_trace * -1 if negative_going else raw_trace
     if use_preprocessed and pre_detrended is not None and pre_baseline is not None:
         detrended = pre_detrended
@@ -631,77 +685,115 @@ def process_cell_simple(raw_trace, fs, negative_going=True,
     detr_for_detection_ss = np.asarray(pre_detrended_ss, dtype=float) if pre_detrended_ss is not None else detr_for_detection
     global_sigma = estimate_noise_mad(detrended)
 
-    cs_trace = apply_filter(detr_for_detection_cs, fs, low=cs_low_cut, high=cs_high_cut, order=cs_order)
-    sigma_cs = estimate_noise_mad(cs_trace)
-    cs_dist = int((cs_min_dist_ms / 1000.0) * fs)
-    if cs_dist < 1:
-        cs_dist = 1
+    detect_cs = bool(detect_cs)
+    detect_ss = bool(detect_ss)
 
-    # CS threshold: local or global
-    if local_baseline:
-        cs_win_samples = max(5, int((local_baseline_cs_ms / 1000.0) * fs))
-        cs_local_sigma = estimate_noise_mad_local(cs_trace, cs_win_samples)
-        cs_threshold_trace = cs_thresh_sigma * cs_local_sigma
-        cs_candidates, _ = find_peaks(cs_trace, distance=cs_dist)
-        # filter by local threshold
-        cs_candidates = cs_candidates[cs_trace[cs_candidates] >= cs_threshold_trace[cs_candidates]]
-    else:
-        cs_threshold_trace = None
-        cs_candidates, _ = find_peaks(cs_trace, height=cs_thresh_sigma * sigma_cs, distance=cs_dist)
+    if detect_cs:
+        cs_trace = apply_filter(
+            detr_for_detection_cs,
+            fs,
+            low=cs_low_cut,
+            high=cs_high_cut,
+            order=cs_order,
+        )
+        sigma_cs = estimate_noise_mad(cs_trace)
+        cs_dist = max(1, int((cs_min_dist_ms / 1000.0) * fs))
 
-    cs_candidates = _filter_peaks_min_fwhm(cs_trace, cs_candidates, fs, cs_min_fwhm_ms)
-
-    if initial_blank_ms is not None and initial_blank_ms > 0:
-        init_blank_samples = int((initial_blank_ms / 1000.0) * fs)
-        cs_peaks = cs_candidates[cs_candidates >= init_blank_samples]
-    else:
-        cs_peaks = cs_candidates
-
-    ss_trace = apply_filter(detr_for_detection_ss, fs, low=ss_low_cut, high=ss_high_cut, order=ss_order)
-    ss_trace_clean = ss_trace.copy()
-    blank_samples = int((ss_blank_ms / 1000.0) * fs)
-    for cs_idx in cs_peaks:
-        start = max(0, cs_idx - blank_samples // 2)
-        end = min(len(raw_trace), start + blank_samples)
-        ss_trace_clean[start:end] = 0
-
-    try:
-        nonzero = ss_trace_clean[ss_trace_clean != 0]
-        if nonzero.size > 0:
-            sigma_ss_filtered = estimate_noise_mad(nonzero)
+        # CS threshold: local or global
+        if local_baseline:
+            cs_win_samples = max(5, int((local_baseline_cs_ms / 1000.0) * fs))
+            cs_local_sigma = estimate_noise_mad_local(cs_trace, cs_win_samples)
+            cs_threshold_trace = cs_thresh_sigma * cs_local_sigma
+            cs_candidates, _ = find_peaks(cs_trace, distance=cs_dist)
+            cs_candidates = cs_candidates[
+                cs_trace[cs_candidates] >= cs_threshold_trace[cs_candidates]
+            ]
         else:
-            sigma_ss_filtered = estimate_noise_mad(ss_trace_clean)
-    except Exception:
-        sigma_ss_filtered = estimate_noise_mad(ss_trace_clean)
-    ss_dist = int((ss_min_dist_ms / 1000.0) * fs)
-    ss_dist = max(1, ss_dist)
-
-    # SS threshold: local or global
-    if local_baseline:
-        ss_win_samples = max(5, int((local_baseline_ss_ms / 1000.0) * fs))
-        ss_local_sigma = estimate_noise_mad_local(ss_trace_clean, ss_win_samples)
-        ss_threshold_trace = ss_thresh_sigma * ss_local_sigma
-        try:
-            ss_candidates, _ = find_peaks(ss_trace_clean, distance=ss_dist)
-            ss_candidates = ss_candidates[ss_trace_clean[ss_candidates] >= ss_threshold_trace[ss_candidates]]
-        except Exception:
-            ss_candidates = np.array([], dtype=int)
-    else:
-        ss_threshold_trace = None
-        try:
-            ss_candidates, _ = find_peaks(
-                ss_trace_clean,
-                height=ss_thresh_sigma * sigma_ss_filtered,
-                distance=ss_dist,
+            cs_threshold_trace = None
+            cs_candidates, _ = find_peaks(
+                cs_trace,
+                height=cs_thresh_sigma * sigma_cs,
+                distance=cs_dist,
             )
-        except Exception:
-            ss_candidates = np.array([], dtype=int)
 
-    if initial_blank_ms is not None and initial_blank_ms > 0:
-        init_blank_samples = int((initial_blank_ms / 1000.0) * fs)
-        ss_peaks = ss_candidates[ss_candidates >= init_blank_samples]
+        cs_candidates = _filter_peaks_min_fwhm(
+            cs_trace,
+            cs_candidates,
+            fs,
+            cs_min_fwhm_ms,
+        )
+        if initial_blank_ms is not None and initial_blank_ms > 0:
+            init_blank_samples = int((initial_blank_ms / 1000.0) * fs)
+            cs_peaks = cs_candidates[cs_candidates >= init_blank_samples]
+        else:
+            cs_peaks = cs_candidates
     else:
-        ss_peaks = ss_candidates
+        cs_trace = np.zeros_like(detr_for_detection_cs, dtype=float)
+        sigma_cs = np.nan
+        cs_threshold_trace = None
+        cs_peaks = np.array([], dtype=int)
+
+    if detect_ss:
+        ss_trace = apply_filter(
+            detr_for_detection_ss,
+            fs,
+            low=ss_low_cut,
+            high=ss_high_cut,
+            order=ss_order,
+        )
+        ss_trace_clean = ss_trace.copy()
+        # CS blanking is meaningful only when CS detection actually ran.  This
+        # prevents a disabled/missing CS channel from suppressing valid SS peaks.
+        if detect_cs:
+            blank_samples = int((ss_blank_ms / 1000.0) * fs)
+            for cs_idx in cs_peaks:
+                start = max(0, cs_idx - blank_samples // 2)
+                end = min(len(raw_trace), start + blank_samples)
+                ss_trace_clean[start:end] = 0
+
+        try:
+            nonzero = ss_trace_clean[ss_trace_clean != 0]
+            if nonzero.size > 0:
+                sigma_ss_filtered = estimate_noise_mad(nonzero)
+            else:
+                sigma_ss_filtered = estimate_noise_mad(ss_trace_clean)
+        except Exception:
+            sigma_ss_filtered = estimate_noise_mad(ss_trace_clean)
+        ss_dist = max(1, int((ss_min_dist_ms / 1000.0) * fs))
+
+        # SS threshold: local or global
+        if local_baseline:
+            ss_win_samples = max(5, int((local_baseline_ss_ms / 1000.0) * fs))
+            ss_local_sigma = estimate_noise_mad_local(ss_trace_clean, ss_win_samples)
+            ss_threshold_trace = ss_thresh_sigma * ss_local_sigma
+            try:
+                ss_candidates, _ = find_peaks(ss_trace_clean, distance=ss_dist)
+                ss_candidates = ss_candidates[
+                    ss_trace_clean[ss_candidates] >= ss_threshold_trace[ss_candidates]
+                ]
+            except Exception:
+                ss_candidates = np.array([], dtype=int)
+        else:
+            ss_threshold_trace = None
+            try:
+                ss_candidates, _ = find_peaks(
+                    ss_trace_clean,
+                    height=ss_thresh_sigma * sigma_ss_filtered,
+                    distance=ss_dist,
+                )
+            except Exception:
+                ss_candidates = np.array([], dtype=int)
+
+        if initial_blank_ms is not None and initial_blank_ms > 0:
+            init_blank_samples = int((initial_blank_ms / 1000.0) * fs)
+            ss_peaks = ss_candidates[ss_candidates >= init_blank_samples]
+        else:
+            ss_peaks = ss_candidates
+    else:
+        ss_trace_clean = np.zeros_like(detr_for_detection_ss, dtype=float)
+        sigma_ss_filtered = np.nan
+        ss_threshold_trace = None
+        ss_peaks = np.array([], dtype=int)
 
     result = {
         'detrended': detrended,
@@ -716,8 +808,12 @@ def process_cell_simple(raw_trace, fs, negative_going=True,
         'det_method': 'Threshold',
         'threshold_mode': 'Sigma x MAD (local)' if local_baseline else 'Sigma x MAD',
         'cs_min_fwhm_ms_used': float(cs_min_fwhm_ms),
-        'cs_threshold_used': float(cs_thresh_sigma * sigma_cs),
-        'ss_threshold_used': float(ss_thresh_sigma * sigma_ss_filtered),
+        'cs_threshold_used': float(cs_thresh_sigma * sigma_cs) if detect_cs else np.nan,
+        'ss_threshold_used': float(ss_thresh_sigma * sigma_ss_filtered) if detect_ss else np.nan,
+        'cs_detection_attempted': detect_cs,
+        'ss_detection_attempted': detect_ss,
+        'cs_detection_status': 'completed' if detect_cs else 'not_attempted_disabled',
+        'ss_detection_status': 'completed' if detect_ss else 'not_attempted_disabled',
         'local_baseline': bool(local_baseline),
         'ss_width_filter_enabled': False,
         'ss_min_dist_ms_used': float(ss_min_dist_ms),

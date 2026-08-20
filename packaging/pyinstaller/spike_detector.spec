@@ -13,6 +13,10 @@ hiddenimports = [
     'PyQt6.QtWidgets',
     'matplotlib.backends.backend_qtagg',
     'openpyxl',
+    'pywt',
+    'sklearn.cluster',
+    'sklearn.decomposition',
+    'sklearn.metrics',
 ]
 
 datas = []

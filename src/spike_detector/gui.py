@@ -23,16 +23,17 @@ python gui_preprocess.py
 
 """
 
+import copy
+import hashlib
 import os
 import sys
 import glob
 import json
+import tempfile
 from datetime import datetime
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, sosfiltfilt, find_peaks, fftconvolve, peak_widths
 from scipy.ndimage import percentile_filter
-from scipy.stats import median_abs_deviation
 import matplotlib
 matplotlib.use('QtAgg')
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -49,6 +50,7 @@ from .utils.processing import (
     _build_parallel_template_banks,
     _filter_peaks_by_reference,
     _resample_template_to_fs,
+    apply_filter,
     apply_frame_processing,
     compute_event_snrs,
     get_interpolated_wave,
@@ -62,7 +64,7 @@ from .utils.session import load_session_path
 from .utils.export import save_figure_with_dialog
 from .utils.stats import mean_std_count
 
-APP_VERSION = '3.5.45'
+APP_VERSION = '3.5.46'
 
 # Orientation compatibility helper (works across PyQt6 / PySide6)
 try:
@@ -226,806 +228,426 @@ def _set_frame_hline(frame):
         pass
 
 
-# -------------------- Core processing helpers (adapted from notebook) --------------------
-
-def estimate_noise_mad(trace):
-    # Robust MAD-based noise estimator with fallbacks.
-    try:
-        mad = median_abs_deviation(trace, scale='normal')
-        if np.isfinite(mad) and mad > 0:
-            return mad
-    except Exception:
-        mad = None
-    # fallback to standard deviation scaled to MAD equivalent if possible
-    try:
-        std = float(np.nanstd(trace))
-        if np.isfinite(std) and std > 0:
-            # For a normal distribution, MAD ~ std * 0.6745
-            return std * 0.6745
-    except Exception:
-        pass
-    # final tiny fallback to avoid zero thresholds
-    return 1e-6
-
-
-def detrend_trace(trace, fs, window_sec=0.05, percentile=20):
-    window_samples = int(window_sec * fs)
-    if window_samples < 5:
-        window_samples = 5
-    baseline = percentile_filter(trace, percentile, size=window_samples)
-    return trace - baseline, baseline
+_DETECTION_CONTROL_BINDINGS = (
+    ('CS_LOW_CUT_HZ', 'spin_cs_low', 'value', 'setValue', 'float'),
+    ('CS_HIGH_CUT_HZ', 'spin_cs_high', 'value', 'setValue', 'float'),
+    ('CS_THRESHOLD_SIGMA', 'spin_cs_thresh', 'value', 'setValue', 'float'),
+    ('CS_FILTER_ORDER', 'spin_cs_order', 'value', 'setValue', 'int'),
+    ('SS_LOW_CUT_HZ', 'spin_ss_low', 'value', 'setValue', 'float'),
+    ('SS_HIGH_CUT_HZ', 'spin_ss_high', 'value', 'setValue', 'float'),
+    ('SS_THRESHOLD_SIGMA', 'spin_ss_thresh', 'value', 'setValue', 'float'),
+    ('SS_MIN_DIST_MS', 'spin_ss_mind', 'value', 'setValue', 'float'),
+    ('SS_BLANK_MS', 'spin_ss_blank', 'value', 'setValue', 'float'),
+    ('SS_FILTER_ORDER', 'spin_ss_order', 'value', 'setValue', 'int'),
+    ('FRAME_PROCESSING_MODE', 'combo_frame_processing', 'currentText', 'setCurrentText', 'str'),
+    ('TEMPLATE_MATCH_METHOD', 'combo_template_method', 'currentText', 'setCurrentText', 'str'),
+    ('TEMPLATE_PARALLEL', 'chk_template_parallel', 'isChecked', 'setChecked', 'bool'),
+    ('TEMPLATE_CS_SIGMA', 'spin_template_cs_sigma', 'value', 'setValue', 'float'),
+    ('TEMPLATE_SS_SIGMA', 'spin_template_ss_sigma', 'value', 'setValue', 'float'),
+    ('LOCAL_BASELINE', 'chk_local_baseline', 'isChecked', 'setChecked', 'bool'),
+    ('LOCAL_BASELINE_SS_MS', 'spin_local_ss_ms', 'value', 'setValue', 'float'),
+    ('LOCAL_BASELINE_CS_MS', 'spin_local_cs_ms', 'value', 'setValue', 'float'),
+    ('DETECTION_OVERRIDE', 'chk_detection_override', 'isChecked', 'setChecked', 'bool'),
+    ('DENOISE_ENABLED', 'chk_denoise', 'isChecked', 'setChecked', 'bool'),
+)
 
 
-def butter_bandpass(lowcut, highcut, fs, order=3):
-    nyq = 0.5 * fs
-    # no filtering requested
-    if lowcut is None and highcut is None:
-        return None
-    # A cutoff set to 0 or below disables that side of the filter.
-    def _norm(val):
-        if val is None:
-            return None
-        try:
-            v = float(val)
-        except Exception:
-            return None
-        if not np.isfinite(v) or v <= 0.0:
-            return None
-        return v / float(nyq)
-
-    low_n = _norm(lowcut)
-    high_n = _norm(highcut)
-    if low_n is None and high_n is None:
-        return None
-    # clamp to valid open interval (0,1)
-    if high_n is not None and high_n >= 1.0:
-        high_n = 1.0 - 1e-3
-    # If both normalized present but inverted or too narrow, skip filtering
-    if low_n is not None and high_n is not None and low_n >= high_n:
-        return None
-    try:
-        if low_n is None:
-            return butter(order, high_n, btype='low', output='sos')
-        if high_n is None:
-            return butter(order, low_n, btype='high', output='sos')
-        return butter(order, [low_n, high_n], btype='band', output='sos')
-    except ValueError:
-        # fallback: do not filter if parameters invalid
-        return None
+def _coerce_control_value(value, value_type):
+    if value_type == 'bool':
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {'true', '1', 'yes', 'on'}:
+                return True
+            if normalized in {'false', '0', 'no', 'off', ''}:
+                return False
+            raise ValueError(f'Invalid boolean setting: {value!r}')
+        return bool(value)
+    if value_type == 'int':
+        return int(value)
+    if value_type == 'float':
+        return float(value)
+    if value_type == 'str':
+        return str(value)
+    raise ValueError(f'Unsupported control value type: {value_type!r}')
 
 
-def apply_filter(trace, fs, low=None, high=None, order=3):
-    sos = butter_bandpass(low, high, fs, order=order)
-    if sos is None:
-        return trace
-    return sosfiltfilt(sos, trace)
-
-
-def apply_frame_processing(trace, frames=0, mode='Rolling average'):
-    """Apply frame-based processing while preserving original signal length."""
-    arr = np.asarray(trace, dtype=float).ravel()
-    try:
-        n_frames = int(frames)
-    except Exception:
-        n_frames = 0
-    if n_frames <= 0 or arr.size <= 1:
-        return arr.copy()
-
-    mode_txt = str(mode)
-    if 'Downsampling' in mode_txt:
-        step = max(1, n_frames)
-        n_blocks = int(np.ceil(arr.size / float(step)))
-        if n_blocks <= 1:
-            return arr.copy()
-        ds = np.empty(n_blocks, dtype=float)
-        x_ds = np.empty(n_blocks, dtype=float)
-        for i in range(n_blocks):
-            s = i * step
-            e = min(arr.size, s + step)
-            blk = arr[s:e]
-            ds[i] = float(np.mean(blk)) if blk.size > 0 else float(arr[min(s, arr.size - 1)])
-            x_ds[i] = s + 0.5 * max(1, (e - s) - 1)
-        x_full = np.arange(arr.size, dtype=float)
-        return np.interp(x_full, x_ds, ds, left=float(ds[0]), right=float(ds[-1]))
-
-    win = int(max(1, n_frames))
-    kern = np.ones(win, dtype=float) / float(win)
-    return np.convolve(arr, kern, mode='same')
-
-
-TEMPLATE_TARGET_FS = 5000.0
-
-
-def _resample_template_to_fs(template, template_fs, target_fs):
-    tpl = np.asarray(template, dtype=float).ravel()
-    if tpl.size <= 3:
-        return tpl
-    try:
-        src_fs = float(template_fs) if template_fs is not None else float(target_fs)
-        dst_fs = float(target_fs)
-    except Exception:
-        return tpl
-    if not np.isfinite(src_fs) or src_fs <= 0 or not np.isfinite(dst_fs) or dst_fs <= 0:
-        return tpl
-    if abs(src_fs - dst_fs) < 1e-9:
-        return tpl
-    duration_s = (tpl.size - 1) / src_fs
-    n_new = int(round(duration_s * dst_fs)) + 1
-    n_new = max(4, n_new)
-    x_old = np.linspace(0.0, duration_s, tpl.size)
-    x_new = np.linspace(0.0, duration_s, n_new)
-    return np.interp(x_new, x_old, tpl)
-
-
-def _resample_to_length(arr, n_out):
-    x = np.asarray(arr, dtype=float).ravel()
-    n_out = int(max(1, n_out))
-    if x.size == 0:
-        return np.zeros(n_out, dtype=float)
-    if x.size == n_out:
-        return x.copy()
-    if x.size == 1:
-        return np.full(n_out, float(x[0]), dtype=float)
-    x_old = np.linspace(0.0, 1.0, x.size)
-    x_new = np.linspace(0.0, 1.0, n_out)
-    return np.interp(x_new, x_old, x)
-
-
-def _resample_trace_to_fs(trace, src_fs, target_fs):
-    x = np.asarray(trace, dtype=float).ravel()
-    if x.size <= 1:
-        return x.copy()
-    try:
-        src = float(src_fs)
-        dst = float(target_fs)
-    except Exception:
-        return x.copy()
-    if not np.isfinite(src) or not np.isfinite(dst) or src <= 0 or dst <= 0:
-        return x.copy()
-    if abs(src - dst) < 1e-9:
-        return x.copy()
-    n_out = int(round(x.size * dst / src))
-    return _resample_to_length(x, max(2, n_out))
-
-
-def _orient_template_peak_positive(template):
-    tpl = np.asarray(template, dtype=float).ravel()
-    if tpl.size <= 3:
-        return tpl
-    x = tpl - np.nanmean(tpl)
-    n = x.size
-    center = n // 2
-    half_w = max(1, int(round(0.1 * n)))
-    s = max(0, center - half_w)
-    e = min(n, center + half_w + 1)
-    try:
-        center_mean = float(np.nanmean(x[s:e]))
-    except Exception:
-        center_mean = np.nan
-    if np.isfinite(center_mean):
-        if center_mean < 0:
-            return -x
-        return x
-    try:
-        if abs(float(np.nanmin(x))) > abs(float(np.nanmax(x))):
-            return -x
-    except Exception:
-        pass
-    return x
-
-
-def _build_template_distribution(template_bank, fs_bank, target_fs, force_peak_positive=False):
-    rows = []
-    if template_bank is None:
-        return None, None
-    for k, tpl in enumerate(template_bank):
-        try:
-            tpl_fs = fs_bank[k] if fs_bank is not None and k < len(fs_bank) else target_fs
-        except Exception:
-            tpl_fs = target_fs
-        try:
-            arr = np.asarray(tpl, dtype=float).ravel()
-            if arr.size <= 3:
-                continue
-            if force_peak_positive:
-                arr = _orient_template_peak_positive(arr)
-            arr_rs = _resample_template_to_fs(arr, tpl_fs, target_fs)
-            if arr_rs.size > 3 and np.all(np.isfinite(arr_rs)):
-                rows.append(arr_rs)
-        except Exception:
+def _sync_control_bindings_to_params(owner, params, bindings=_DETECTION_CONTROL_BINDINGS):
+    """Copy the current GUI control values into the parameter dictionary."""
+    for param_name, attr_name, getter_name, _, value_type in bindings:
+        widget = getattr(owner, attr_name, None)
+        if widget is None:
             continue
-    if len(rows) == 0:
-        return None, None
-    lengths = [int(np.asarray(r).size) for r in rows]
-    m = int(np.median(lengths))
-    m = max(4, m)
-    stack = np.vstack([_resample_to_length(np.asarray(r, dtype=float).ravel(), m) for r in rows])
-    mu_signal = np.nanmean(stack, axis=0)
-    return mu_signal, stack
+        getter = getattr(widget, getter_name)
+        params[param_name] = _coerce_control_value(getter(), value_type)
 
 
-def _llr_probability_vector(trace, mu_signal, sigma_signal, mu_noise, sigma_noise):
-    x = np.asarray(trace, dtype=float).ravel()
-    mu_s = np.asarray(mu_signal, dtype=float).ravel()
-    sig_s = np.asarray(sigma_signal, dtype=float).ravel()
-    if x.size == 0 or mu_s.size <= 3 or sig_s.size != mu_s.size:
-        return np.zeros_like(x)
-
-    eps = 1e-9
-    sig_b = float(max(abs(float(sigma_noise)), eps))
-    mu_b = float(mu_noise)
-    sig_s = np.maximum(np.abs(sig_s), eps)
-    m = int(mu_s.size)
-
-    x2 = x * x
-    ones = np.ones(m, dtype=float)
-
-    sum_x = fftconvolve(x, ones, mode='same')
-    sum_x2 = fftconvolve(x2, ones, mode='same')
-
-    inv_var_s = 1.0 / (sig_s * sig_s)
-    w1 = inv_var_s
-    w2 = mu_s * inv_var_s
-    w3 = (mu_s * mu_s) * inv_var_s
-
-    term_signal = (
-        -0.5 * float(np.sum(np.log(2.0 * np.pi * sig_s * sig_s)))
-        -0.5 * fftconvolve(x2, w1[::-1], mode='same')
-        + fftconvolve(x, w2[::-1], mode='same')
-        -0.5 * float(np.sum(w3))
-    )
-
-    term_noise = (
-        -0.5 * m * float(np.log(2.0 * np.pi * sig_b * sig_b))
-        -0.5 * (sum_x2 - 2.0 * mu_b * sum_x + m * (mu_b * mu_b)) / (sig_b * sig_b)
-    )
-
-    return np.asarray(term_signal - term_noise, dtype=float)
-
-
-def _compute_llr_from_template_bank(trace, template_bank, fs_bank, fs, force_peak_positive=False):
-    x = np.asarray(trace, dtype=float).ravel()
-    if x.size == 0:
-        return x
-    mu_signal, stack = _build_template_distribution(template_bank, fs_bank, fs, force_peak_positive=force_peak_positive)
-    if mu_signal is None or stack is None:
-        return np.zeros_like(x)
-
-    mu_noise = float(np.nanmedian(x))
-    sigma_noise = float(estimate_noise_mad(x))
-    sigma_noise = max(abs(sigma_noise), 1e-9)
-
-    n_templates = int(stack.shape[0])
-    if n_templates > 9:
-        sigma_signal = np.nanstd(stack, axis=0, ddof=1)
-    else:
-        sigma_signal = np.full(mu_signal.shape, sigma_noise, dtype=float)
-    sigma_signal = np.maximum(np.asarray(sigma_signal, dtype=float), max(1e-9, sigma_noise * 1e-3))
-
-    return _llr_probability_vector(x, mu_signal, sigma_signal, mu_noise, sigma_noise)
-
-
-def _kmeans_points(points, k, max_iter=40):
-    x = np.asarray(points, dtype=float)
-    if x.ndim != 2 or x.shape[0] == 0:
-        return np.zeros(0, dtype=int)
-    n = x.shape[0]
-    k = int(max(1, min(int(k), n)))
-    init_idx = np.linspace(0, n - 1, k).round().astype(int)
-    centers = x[init_idx].copy()
-    labels = np.zeros(n, dtype=int)
-    for _ in range(int(max_iter)):
-        d2 = np.sum((x[:, None, :] - centers[None, :, :]) ** 2, axis=2)
-        new_labels = np.argmin(d2, axis=1)
-        if np.array_equal(new_labels, labels):
-            break
-        labels = new_labels
-        for ci in range(k):
-            mask = (labels == ci)
-            if np.any(mask):
-                centers[ci] = np.mean(x[mask], axis=0)
-    return labels
-
-
-def _build_parallel_template_banks(template_bank, fs_bank, target_fs, force_peak_positive=False, max_use_types=3):
-    if template_bank is None or len(template_bank) == 0:
-        return []
-    rows = []
-    for k, tpl in enumerate(template_bank):
-        try:
-            tpl_fs = fs_bank[k] if fs_bank is not None and k < len(fs_bank) else target_fs
-        except Exception:
-            tpl_fs = target_fs
-        try:
-            arr = np.asarray(tpl, dtype=float).ravel()
-            if arr.size <= 3:
-                continue
-            if force_peak_positive:
-                arr = _orient_template_peak_positive(arr)
-            arr_rs = _resample_template_to_fs(arr, tpl_fs, target_fs)
-            if arr_rs.size > 3 and np.all(np.isfinite(arr_rs)):
-                rows.append(np.asarray(arr_rs, dtype=float).ravel())
-        except Exception:
+def _apply_params_to_control_bindings(owner, params, bindings=_DETECTION_CONTROL_BINDINGS):
+    """Apply parameters to GUI controls without signal-driven write-back races."""
+    for param_name, attr_name, _, setter_name, value_type in bindings:
+        if param_name not in params:
             continue
-    if len(rows) == 0:
-        return []
-
-    lengths = [r.size for r in rows]
-    m = max(4, int(np.median(lengths)))
-    stack = np.vstack([_resample_to_length(r, m) for r in rows])
-
-    centered = stack - np.mean(stack, axis=0, keepdims=True)
-    if centered.shape[0] > 1 and centered.shape[1] > 1:
-        try:
-            _, _, vt = np.linalg.svd(centered, full_matrices=False)
-            n_pc = max(1, min(2, vt.shape[0]))
-            feats = centered @ vt[:n_pc].T
-        except Exception:
-            feats = centered[:, :1]
-    else:
-        feats = centered[:, :1]
-
-    n_templates = stack.shape[0]
-    k_clusters = max(1, min(max(4, max_use_types), n_templates))
-    labels = _kmeans_points(feats, k_clusters)
-
-    unique, counts = np.unique(labels, return_counts=True)
-    order = np.argsort(-counts)
-    chosen = [int(unique[idx]) for idx in order[:max(1, min(int(max_use_types), unique.size))]]
-
-    out = []
-    for cid in chosen:
-        mask = (labels == cid)
-        if not np.any(mask):
+        widget = getattr(owner, attr_name, None)
+        if widget is None:
             continue
-        bank = [stack[i].copy() for i in np.where(mask)[0]]
-        fs_list = [float(target_fs)] * len(bank)
-        out.append((bank, fs_list))
-    return out
-
-
-def _filter_peaks_by_reference(peaks, ref_peaks, tol_samples):
-    p = np.asarray(peaks, dtype=int).ravel()
-    r = np.asarray(ref_peaks, dtype=int).ravel()
-    if p.size == 0 or r.size == 0:
-        return np.array([], dtype=int)
-    tol = max(0, int(tol_samples))
-    r_sorted = np.sort(r)
-    keep = []
-    for pk in p:
-        i = np.searchsorted(r_sorted, pk)
-        ok = False
-        if i < r_sorted.size and abs(int(r_sorted[i]) - int(pk)) <= tol:
-            ok = True
-        if i > 0 and abs(int(r_sorted[i - 1]) - int(pk)) <= tol:
-            ok = True
-        if ok:
-            keep.append(int(pk))
-    if len(keep) == 0:
-        return np.array([], dtype=int)
-    return np.asarray(sorted(set(keep)), dtype=int)
-
-
-def _filter_peaks_min_fwhm(signal, peaks, fs_hz, min_fwhm_ms):
-    p = np.asarray(peaks, dtype=int).ravel()
-    if p.size == 0:
-        return np.array([], dtype=int)
-    try:
-        min_ms = float(min_fwhm_ms)
-    except Exception:
-        return np.sort(np.unique(p))
-    try:
-        fs_val = float(fs_hz)
-    except Exception:
-        fs_val = np.nan
-    if (not np.isfinite(min_ms)) or min_ms <= 0 or (not np.isfinite(fs_val)) or fs_val <= 0:
-        return np.sort(np.unique(p))
-    try:
-        widths_samples, _, _, _ = peak_widths(np.asarray(signal, dtype=float), p, rel_height=0.5)
-        fwhm_ms = (widths_samples / fs_val) * 1000.0
-        keep = p[fwhm_ms > min_ms]
-        if keep.size == 0:
-            return np.array([], dtype=int)
-        return np.asarray(sorted(set(keep.tolist())), dtype=int)
-    except Exception:
-        return np.sort(np.unique(p))
-
-
-def process_cell_template_matching(raw_trace, fs,
-                                   template_cs_bank=None, template_ss_bank=None,
-                                   template_cs_fs_bank=None, template_ss_fs_bank=None,
-                                   negative_going=True,
-                                   cs_low_cut=0.0, cs_high_cut=150.0, cs_thresh_sigma=6.0, cs_min_dist_ms=25,
-                                   cs_min_fwhm_ms=4.0,
-                                   ss_low_cut=0.0, ss_high_cut=0.0, ss_thresh_sigma=2.5,
-                                   ss_min_dist_ms=2, ss_blank_ms=15,
-                                   template_match_method='LLR Probability Vector',
-                                   parallel_match=False,
-                                   use_preprocessed=False, pre_detrended=None, pre_baseline=None,
-                                   pre_detrended_cs=None, pre_detrended_ss=None,
-                                   initial_blank_ms=0.0, cs_order=3, ss_order=3):
-    working = raw_trace * -1 if negative_going else raw_trace
-    if use_preprocessed and pre_detrended is not None and pre_baseline is not None:
-        detrended = pre_detrended
-        baseline = pre_baseline
-    else:
-        detrended, baseline = detrend_trace(working, fs, window_sec=0.05, percentile=20)
-
-    detr_for_detection = detrended
-    detr_for_detection_cs = np.asarray(pre_detrended_cs, dtype=float) if pre_detrended_cs is not None else detr_for_detection
-    detr_for_detection_ss = np.asarray(pre_detrended_ss, dtype=float) if pre_detrended_ss is not None else detr_for_detection
-
-    global_sigma = estimate_noise_mad(detrended)
-
-    sim_fs = float(max(float(fs), TEMPLATE_TARGET_FS))
-    cs_base = apply_filter(detr_for_detection_cs, fs, low=cs_low_cut, high=cs_high_cut, order=cs_order)
-    cs_base_sim = _resample_trace_to_fs(cs_base, fs, sim_fs)
-    if bool(parallel_match):
-        cs_banks = _build_parallel_template_banks(template_cs_bank, template_cs_fs_bank, sim_fs,
-                                                  force_peak_positive=bool(negative_going),
-                                                  max_use_types=3)
-        cs_scores = []
-        cs_union_candidates = []
-        cs_thr_each = []
-        for bk, bk_fs in cs_banks:
-            s = _compute_llr_from_template_bank(cs_base_sim, bk, bk_fs, sim_fs, force_peak_positive=False)
-            cs_scores.append(s)
-            try:
-                sig_i = estimate_noise_mad(s)
-                thr_i = float(cs_thresh_sigma * sig_i)
-                cs_thr_each.append(thr_i)
-                p_i, _ = find_peaks(s, height=thr_i, distance=max(1, int((cs_min_dist_ms / 1000.0) * sim_fs)))
-                if p_i.size > 0:
-                    cs_union_candidates.append(np.asarray(p_i, dtype=int))
-            except Exception:
-                pass
-        if len(cs_scores) > 0:
-            cs_trace_sim = np.maximum.reduce(cs_scores)
-        else:
-            cs_trace_sim = _compute_llr_from_template_bank(cs_base_sim, template_cs_bank, template_cs_fs_bank, sim_fs, force_peak_positive=bool(negative_going))
-    else:
-        cs_trace_sim = _compute_llr_from_template_bank(cs_base_sim, template_cs_bank, template_cs_fs_bank, sim_fs, force_peak_positive=bool(negative_going))
-    sigma_cs = estimate_noise_mad(cs_trace_sim)
-    cs_dist = max(1, int((cs_min_dist_ms / 1000.0) * sim_fs))
-    cs_has_templates = template_cs_bank is not None and len(template_cs_bank) > 0
-    if cs_has_templates:
-        cs_threshold_used = float(cs_thresh_sigma * sigma_cs)
-        cs_candidates_sim, _ = find_peaks(cs_trace_sim, height=cs_threshold_used, distance=cs_dist)
-        if bool(parallel_match):
-            extra = []
-            try:
-                if len(cs_union_candidates) > 0:
-                    extra.append(np.concatenate(cs_union_candidates))
-            except Exception:
-                pass
-            if len(extra) > 0:
-                cs_candidates_sim = np.unique(np.concatenate([cs_candidates_sim] + extra).astype(int))
-            try:
-                if len(cs_thr_each) > 0:
-                    cs_threshold_used = float(min([cs_threshold_used] + cs_thr_each))
-            except Exception:
-                pass
-    else:
-        cs_threshold_used = np.nan
-        cs_candidates_sim = np.array([], dtype=int)
-    cs_candidates_sim = _filter_peaks_min_fwhm(cs_trace_sim, cs_candidates_sim, sim_fs, cs_min_fwhm_ms)
-    if initial_blank_ms is not None and initial_blank_ms > 0:
-        init_blank_samples = int((initial_blank_ms / 1000.0) * sim_fs)
-        cs_candidates_sim = cs_candidates_sim[cs_candidates_sim >= init_blank_samples]
-    if cs_candidates_sim.size > 0:
-        cs_peaks = np.unique(np.clip(np.round(cs_candidates_sim * (fs / sim_fs)).astype(int), 0, len(raw_trace) - 1))
-    else:
-        cs_peaks = np.array([], dtype=int)
-
-    ss_base = apply_filter(detr_for_detection_ss, fs, low=ss_low_cut, high=ss_high_cut, order=ss_order)
-    ss_base_sim = _resample_trace_to_fs(ss_base, fs, sim_fs)
-    ss_base_clean_sim = ss_base_sim.copy()
-    blank_samples = max(0, int((ss_blank_ms / 1000.0) * sim_fs))
-    for cs_idx in cs_candidates_sim:
-        start = max(0, cs_idx - blank_samples // 2)
-        end = min(len(ss_base_clean_sim), start + blank_samples)
-        ss_base_clean_sim[start:end] = 0
-
-    if bool(parallel_match):
-        ss_banks = _build_parallel_template_banks(template_ss_bank, template_ss_fs_bank, sim_fs,
-                                                  force_peak_positive=bool(negative_going),
-                                                  max_use_types=3)
-        ss_scores = []
-        ss_union_candidates = []
-        ss_thr_each = []
-        for bk, bk_fs in ss_banks:
-            s = _compute_llr_from_template_bank(ss_base_clean_sim, bk, bk_fs, sim_fs, force_peak_positive=False)
-            ss_scores.append(s)
-            try:
-                sig_i = estimate_noise_mad(s)
-                thr_i = float(ss_thresh_sigma * sig_i)
-                ss_thr_each.append(thr_i)
-                p_i, _ = find_peaks(s, height=thr_i, distance=max(1, int((ss_min_dist_ms / 1000.0) * sim_fs)))
-                if p_i.size > 0:
-                    ss_union_candidates.append(np.asarray(p_i, dtype=int))
-            except Exception:
-                pass
-        if len(ss_scores) > 0:
-            ss_trace_sim = np.maximum.reduce(ss_scores)
-        else:
-            ss_trace_sim = _compute_llr_from_template_bank(ss_base_clean_sim, template_ss_bank, template_ss_fs_bank, sim_fs, force_peak_positive=bool(negative_going))
-    else:
-        ss_trace_sim = _compute_llr_from_template_bank(ss_base_clean_sim, template_ss_bank, template_ss_fs_bank, sim_fs, force_peak_positive=bool(negative_going))
-
-    sigma_ss = estimate_noise_mad(ss_trace_sim)
-    ss_dist = max(1, int((ss_min_dist_ms / 1000.0) * sim_fs))
-    ss_has_templates = template_ss_bank is not None and len(template_ss_bank) > 0
-    if ss_has_templates:
-        ss_threshold_used = float(ss_thresh_sigma * sigma_ss)
-        ss_candidates_sim, _ = find_peaks(ss_trace_sim, height=ss_threshold_used, distance=ss_dist)
-        if bool(parallel_match):
-            extra = []
-            try:
-                if len(ss_union_candidates) > 0:
-                    extra.append(np.concatenate(ss_union_candidates))
-            except Exception:
-                pass
-            if len(extra) > 0:
-                ss_candidates_sim = np.unique(np.concatenate([ss_candidates_sim] + extra).astype(int))
-            try:
-                if len(ss_thr_each) > 0:
-                    ss_threshold_used = float(min([ss_threshold_used] + ss_thr_each))
-            except Exception:
-                pass
-    else:
-        ss_threshold_used = np.nan
-        ss_candidates_sim = np.array([], dtype=int)
-    if initial_blank_ms is not None and initial_blank_ms > 0:
-        init_blank_samples = int((initial_blank_ms / 1000.0) * sim_fs)
-        ss_candidates_sim = ss_candidates_sim[ss_candidates_sim >= init_blank_samples]
-    if ss_candidates_sim.size > 0:
-        ss_peaks = np.unique(np.clip(np.round(ss_candidates_sim * (fs / sim_fs)).astype(int), 0, len(raw_trace) - 1))
-    else:
-        ss_peaks = np.array([], dtype=int)
-
-    cs_similarity_trace = _resample_to_length(cs_trace_sim, len(raw_trace))
-    ss_similarity_trace = _resample_to_length(ss_trace_sim, len(raw_trace))
-    ss_base_clean = _resample_to_length(ss_base_clean_sim, len(raw_trace))
-
-    return {
-        'detrended': detrended,
-        'baseline': baseline,
-        'cs_trace': cs_base,
-        'cs_peaks': cs_peaks,
-        'ss_trace': ss_base_clean,
-        'ss_peaks': ss_peaks,
-        'sigma_cs': sigma_cs,
-        'sigma_ss': sigma_ss,
-        'raw_sigma': global_sigma,
-        'det_method': f'Template Matching ({template_match_method})',
-        'threshold_mode': 'Sigma x MAD',
-        'parallel_match': bool(parallel_match),
-        'cs_min_fwhm_ms_used': float(cs_min_fwhm_ms),
-        'cs_threshold_used': cs_threshold_used,
-        'ss_threshold_used': ss_threshold_used,
-        'cs_similarity_trace': cs_similarity_trace,
-        'ss_similarity_trace': ss_similarity_trace,
-    }
-
-
-
-
-
-def process_cell_simple(raw_trace, fs, negative_going=True,
-                        cs_low_cut=0.0, cs_high_cut=150.0, cs_thresh_sigma=6.0, cs_min_dist_ms=25,
-                        cs_min_fwhm_ms=4.0,
-                        ss_low_cut=0.0, ss_high_cut=0.0, ss_thresh_sigma=2.5,
-                        ss_min_dist_ms=2, ss_blank_ms=15, ss_min_width_ms=1, ss_max_width_ms=6,
-                        use_preprocessed=False, pre_detrended=None, pre_baseline=None,
-                        pre_detrended_cs=None, pre_detrended_ss=None,
-                        initial_blank_ms=0.0, cs_order=3, ss_order=3,
-                        local_baseline=False, local_baseline_cs_ms=200.0,
-                        local_baseline_ss_ms=50.0):
-    # allow upstream code to provide averaged + baseline-corrected (detrended) signal
-    working = raw_trace * -1 if negative_going else raw_trace
-    if use_preprocessed and pre_detrended is not None and pre_baseline is not None:
-        detrended = pre_detrended
-        baseline = pre_baseline
-    else:
-        detrended, baseline = detrend_trace(working, fs, window_sec=0.05, percentile=20)
-    # If baseline is effectively disabled (all zeros), remove very-low-frequency
-    # components for detection only so DC/drift doesn't dominate filtered traces.
-    detr_for_detection = detrended
-    try:
-        if isinstance(baseline, np.ndarray) and np.allclose(baseline, 0):
-            # apply a mild high-pass at 1 Hz to remove DC/drift for detection
-            try:
-                detr_for_detection = apply_filter(detrended, fs, low=1.0, high=None, order=3)
-            except Exception:
-                detr_for_detection = detrended
-    except Exception:
-        detr_for_detection = detrended
-    detr_for_detection_cs = np.asarray(pre_detrended_cs, dtype=float) if pre_detrended_cs is not None else detr_for_detection
-    detr_for_detection_ss = np.asarray(pre_detrended_ss, dtype=float) if pre_detrended_ss is not None else detr_for_detection
-    global_sigma = estimate_noise_mad(detrended)
-
-    # CS stream. A cutoff set to 0 disables that side of the filter.
-    # Use detr_for_detection (possibly high-passed) for computing detection traces
-    cs_trace = apply_filter(detr_for_detection_cs, fs, low=cs_low_cut, high=cs_high_cut, order=cs_order)
-    sigma_cs = estimate_noise_mad(cs_trace)
-    cs_dist = int((cs_min_dist_ms / 1000.0) * fs)
-    if cs_dist < 1:
-        cs_dist = 1
-
-    # CS threshold: local or global
-    if local_baseline:
-        from .utils.processing import estimate_noise_mad_local
-        cs_win_samples = max(5, int((local_baseline_cs_ms / 1000.0) * fs))
-        cs_local_sigma = estimate_noise_mad_local(cs_trace, cs_win_samples)
-        cs_threshold_trace = cs_thresh_sigma * cs_local_sigma
-        cs_candidates, _ = find_peaks(cs_trace, distance=cs_dist)
-        cs_candidates = cs_candidates[cs_trace[cs_candidates] >= cs_threshold_trace[cs_candidates]]
-    else:
-        cs_threshold_trace = None
-        cs_candidates, _ = find_peaks(cs_trace, height=cs_thresh_sigma * sigma_cs, distance=cs_dist)
-
-    cs_candidates = _filter_peaks_min_fwhm(cs_trace, cs_candidates, fs, cs_min_fwhm_ms)
-
-    # remove peaks that fall within the initial blank period (if any)
-    if initial_blank_ms is not None and initial_blank_ms > 0:
-        init_blank_samples = int((initial_blank_ms / 1000.0) * fs)
-        cs_peaks = cs_candidates[cs_candidates >= init_blank_samples]
-    else:
-        cs_peaks = cs_candidates
-
-    # SS stream (bandpass)
-    ss_trace = apply_filter(detr_for_detection_ss, fs, low=ss_low_cut, high=ss_high_cut, order=ss_order)
-    ss_trace_clean = ss_trace.copy()
-    blank_samples = int((ss_blank_ms / 1000.0) * fs)
-    for cs_idx in cs_peaks:
-        # blank centered on CS
-        start = max(0, cs_idx - blank_samples // 2)
-        end = min(len(raw_trace), start + blank_samples)
-        ss_trace_clean[start:end] = 0
-    # Robust sigma for SS: prefer non-zero samples after blanking, else use estimator on full signal
-    try:
-        nonzero = ss_trace_clean[ss_trace_clean != 0]
-        if nonzero.size > 0:
-            sigma_ss_filtered = estimate_noise_mad(nonzero)
-        else:
-            sigma_ss_filtered = estimate_noise_mad(ss_trace_clean)
-    except Exception:
-        sigma_ss_filtered = estimate_noise_mad(ss_trace_clean)
-    ss_dist = int((ss_min_dist_ms / 1000.0) * fs)
-    ss_dist = max(1, ss_dist)
-
-    # SS threshold: local or global
-    if local_baseline:
-        from .utils.processing import estimate_noise_mad_local
-        ss_win_samples = max(5, int((local_baseline_ss_ms / 1000.0) * fs))
-        ss_local_sigma = estimate_noise_mad_local(ss_trace_clean, ss_win_samples)
-        ss_threshold_trace = ss_thresh_sigma * ss_local_sigma
+        previous_block_state = None
+        if hasattr(widget, 'blockSignals'):
+            previous_block_state = widget.blockSignals(True)
         try:
-            ss_candidates, _ = find_peaks(ss_trace_clean, distance=ss_dist)
-            ss_candidates = ss_candidates[ss_trace_clean[ss_candidates] >= ss_threshold_trace[ss_candidates]]
-        except Exception:
-            ss_candidates = np.array([], dtype=int)
-    else:
-        ss_threshold_trace = None
-        try:
-            ss_candidates, _ = find_peaks(
-                ss_trace_clean,
-                height=ss_thresh_sigma * sigma_ss_filtered,
-                distance=ss_dist,
+            setter = getattr(widget, setter_name)
+            setter(_coerce_control_value(params[param_name], value_type))
+        finally:
+            if previous_block_state is not None:
+                widget.blockSignals(previous_block_state)
+
+
+def _validated_time_axis_ms(time_ms, n_samples):
+    """Return a finite 1-D time axis matching the signal sample count."""
+    axis = np.asarray(time_ms, dtype=float)
+    expected = int(n_samples)
+    if axis.ndim != 1:
+        raise ValueError(f'time_ms must be one-dimensional, got shape {axis.shape}.')
+    if axis.size != expected:
+        raise ValueError(f'time_ms has {axis.size} samples; raw_data has {expected}.')
+    if not np.all(np.isfinite(axis)):
+        raise ValueError('time_ms contains non-finite values.')
+    return axis
+
+
+def _validated_peak_indices(peaks, n_samples, spike_type):
+    """Return integer, in-bounds peak indices or fail before exporting times."""
+    values = np.asarray(peaks)
+    if values.size == 0:
+        return np.empty(0, dtype=np.intp)
+    try:
+        numeric = np.asarray(values, dtype=float).ravel()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{spike_type} peak indices are not numeric.') from exc
+    if not np.all(np.isfinite(numeric)):
+        raise ValueError(f'{spike_type} peak indices contain non-finite values.')
+    rounded = np.rint(numeric)
+    if not np.all(numeric == rounded):
+        raise ValueError(f'{spike_type} peak indices must be integers.')
+    indices = rounded.astype(np.intp)
+    limit = int(n_samples)
+    invalid = indices[(indices < 0) | (indices >= limit)]
+    if invalid.size:
+        preview = ', '.join(str(int(v)) for v in invalid[:5])
+        raise IndexError(f'{spike_type} peak indices out of bounds for {limit} samples: {preview}')
+    return indices
+
+
+def _result_channel_attempted(result, spike_type):
+    """Return whether a result represents a completed channel analysis.
+
+    Older in-memory results did not include status fields, so they retain the
+    historical assumption that both channels were run.  New template-matching
+    results explicitly distinguish an unrun channel from a completed zero count.
+    """
+    if not isinstance(result, dict):
+        return False
+    prefix = str(spike_type).strip().lower()
+    attempted_key = f'{prefix}_detection_attempted'
+    status_key = f'{prefix}_detection_status'
+    if attempted_key in result:
+        return bool(result[attempted_key])
+    if status_key in result:
+        return str(result[status_key]).strip().lower().startswith('completed')
+    return True
+
+
+def _result_channel_not_run_message(result, spike_type):
+    """Return a viewer label for an explicitly unrun event channel."""
+    label = str(spike_type).strip().upper()
+    if _result_channel_attempted(result, label):
+        return None
+    status = str(
+        result.get(f'{label.lower()}_detection_status', 'not_run')
+        if isinstance(result, dict)
+        else 'not_run'
+    ).strip().lower()
+    if 'missing_template' in status:
+        return f'{label} not run: template missing'
+    return f'{label} not run: {status.replace("_", " ")}'
+
+
+def _effective_detection_params(params, detection_method, two_step):
+    """Freeze the parameters that actually drove a detection run."""
+    effective = dict(params)
+    effective['DETECTION_METHOD'] = str(detection_method)
+    effective['TWO_STEP_ENABLED'] = bool(two_step)
+    return effective
+
+
+def _freeze_template_store(template_store):
+    """Deep-copy the template banks used by a run before GUI events can mutate them."""
+    source = template_store if isinstance(template_store, dict) else {}
+    return copy.deepcopy({
+        key: list(source.get(key, []))
+        for key in (
+            'cs_templates',
+            'ss_templates',
+            'fs_cs',
+            'fs_ss',
+            'cs_sources',
+            'ss_sources',
+        )
+    })
+
+
+def _template_store_provenance(template_store):
+    """Describe and hash the exact template inputs frozen for a run."""
+    store = template_store if isinstance(template_store, dict) else {}
+    result = {}
+    for label, bank_key, fs_key, sources_key in (
+        ('CS', 'cs_templates', 'fs_cs', 'cs_sources'),
+        ('SS', 'ss_templates', 'fs_ss', 'ss_sources'),
+    ):
+        bank = list(store.get(bank_key, []))
+        fs_bank = list(store.get(fs_key, []))
+        source_paths = [str(value) for value in store.get(sources_key, [])]
+        sources = []
+        for source_path in source_paths:
+            source_record = {
+                'basename': os.path.basename(source_path),
+                'sha256': None,
+            }
+            if os.path.isfile(source_path):
+                try:
+                    digest = hashlib.sha256()
+                    with open(source_path, 'rb') as stream:
+                        for block in iter(lambda: stream.read(1024 * 1024), b''):
+                            digest.update(block)
+                    source_record['sha256'] = digest.hexdigest()
+                except OSError:
+                    source_record['sha256'] = None
+            sources.append(source_record)
+
+        templates = []
+        for index, template in enumerate(bank):
+            waveform = np.ascontiguousarray(
+                np.asarray(template, dtype='<f8').ravel()
             )
-        except Exception:
-            ss_candidates = np.array([], dtype=int)
-
-    # No local SNR filtering: accept SS candidates directly, but exclude initial blank
-    if initial_blank_ms is not None and initial_blank_ms > 0:
-        init_blank_samples = int((initial_blank_ms / 1000.0) * fs)
-        ss_peaks = ss_candidates[ss_candidates >= init_blank_samples]
-    else:
-        ss_peaks = ss_candidates
-
-    result = {
-        'detrended': detrended,
-        'baseline': baseline,
-        'cs_trace': cs_trace,
-        'cs_peaks': cs_peaks,
-        'ss_trace': ss_trace_clean,
-        'ss_peaks': ss_peaks,
-        'sigma_cs': sigma_cs,
-        'sigma_ss': sigma_ss_filtered,
-        'raw_sigma': global_sigma,
-        'det_method': 'Threshold',
-        'threshold_mode': 'Sigma x MAD (local)' if local_baseline else 'Sigma x MAD',
-        'cs_min_fwhm_ms_used': float(cs_min_fwhm_ms),
-        'cs_threshold_used': float(cs_thresh_sigma * sigma_cs),
-        'ss_threshold_used': float(ss_thresh_sigma * sigma_ss_filtered),
-        'local_baseline': bool(local_baseline),
-        'ss_width_filter_enabled': False,
-        'ss_min_dist_ms_used': float(ss_min_dist_ms),
-        'ss_blank_ms_used': float(ss_blank_ms),
-        'initial_blank_ms_used': float(initial_blank_ms) if initial_blank_ms is not None else 0.0,
-    }
-    if cs_threshold_trace is not None:
-        result['cs_threshold_trace'] = cs_threshold_trace
-    if ss_threshold_trace is not None:
-        result['ss_threshold_trace'] = ss_threshold_trace
+            fs_value = fs_bank[index] if index < len(fs_bank) else np.nan
+            try:
+                fs_hz = float(fs_value)
+            except (TypeError, ValueError):
+                fs_hz = np.nan
+            templates.append({
+                'index': int(index),
+                'n_samples': int(waveform.size),
+                'fs_hz': fs_hz if np.isfinite(fs_hz) else None,
+                'waveform_sha256': hashlib.sha256(waveform.tobytes()).hexdigest(),
+            })
+        result[label] = {
+            'count': len(templates),
+            'templates': templates,
+            'sources': sources,
+        }
     return result
 
 
-def get_interpolated_wave(wave, fs, upscale_factor=10):
-    n_points = len(wave)
-    if n_points <= 1:
-        return np.arange(n_points), wave
-    x_new = np.linspace(0, n_points - 1, int(n_points * upscale_factor))
+def _template_bank_object_array(values):
+    """Return a one-dimensional object array without stacking equal-length waves."""
+    items = [] if values is None else list(values)
+    result = np.empty(len(items), dtype=object)
+    for index, value in enumerate(items):
+        result[index] = np.asarray(value, dtype=float).copy()
+    return result
+
+
+def _session_has_complete_detection_results(data):
+    """Return True only for an entirely completed, viewer-safe detection run."""
+    if not isinstance(data, dict) or data.get('detection_run_ok') is not True:
+        return False
+    results = data.get('results', [])
+    return isinstance(results, (list, tuple)) and any(
+        isinstance(result, dict) for result in results
+    )
+
+
+def _invalidate_detection_session(data, error=None):
+    """Remove partial/stale detection outputs after a failed session run."""
+    if not isinstance(data, dict):
+        return
+    data['detection_run_ok'] = False
+    data['detection_run_error'] = None if error is None else str(error)
+    data['results'] = []
+    data['spike_times_cs'] = []
+    data['spike_times_ss'] = []
+    data['cs_detection_attempted'] = []
+    data['ss_detection_attempted'] = []
+    data['cs_detection_status'] = []
+    data['ss_detection_status'] = []
+    for key in (
+        'processed_raw_data',
+        'baseline_traces',
+        'analysis_settings',
+        'detection_run_context',
+    ):
+        data.pop(key, None)
+
+
+def _instantaneous_rates_hz(peaks, time_ms, spike_type):
+    """Compute event-to-event rates from recorded timestamps, not index/fs."""
+    axis_values = np.asarray(time_ms, dtype=float).ravel()
+    axis = _validated_time_axis_ms(axis_values, axis_values.size)
+    indices = _validated_peak_indices(peaks, axis.size, spike_type)
+    if indices.size < 2:
+        return np.empty(0, dtype=float)
+    event_times_ms = np.sort(axis[indices])
+    intervals_ms = np.diff(event_times_ms)
+    intervals_ms = intervals_ms[np.isfinite(intervals_ms) & (intervals_ms > 0)]
+    if intervals_ms.size == 0:
+        return np.empty(0, dtype=float)
+    rates = 1000.0 / intervals_ms
+    return rates[np.isfinite(rates)]
+
+
+def _show_preview_error_status(owner, message):
+    """Show a preview error while remembering the status text it replaced."""
+    if owner is None:
+        return
     try:
-        from scipy.interpolate import CubicSpline
-        cs = CubicSpline(np.arange(n_points), wave)
-        return x_new, cs(x_new)
+        status_bar = owner.statusBar()
+        if not getattr(owner, '_preview_error_status_message', None):
+            owner._preview_error_previous_status = status_bar.currentMessage()
+        owner._preview_error_status_message = str(message)
+        status_bar.showMessage(str(message))
     except Exception:
-        # fallback to simple interpolation
-        return x_new, np.interp(x_new, np.arange(n_points), wave)
+        pass
 
 
-def get_wave_stats(wave, time_axis_ms):
-    if len(wave) == 0:
-        return np.nan, np.nan
-    arr = np.asarray(wave, dtype=float).ravel()
-    tx = np.asarray(time_axis_ms, dtype=float).ravel()
-    if arr.size == 0 or tx.size != arr.size:
-        return np.nan, np.nan
-    finite = np.isfinite(arr) & np.isfinite(tx)
-    if not np.any(finite):
-        return np.nan, np.nan
-    arr = arr[finite]
-    tx = tx[finite]
-    if arr.size == 0:
-        return np.nan, np.nan
-    peak_idx = int(np.nanargmax(arr))
-    n_base = max(5, int(round(0.10 * arr.size)))
-    n_base = min(n_base, max(1, peak_idx)) if peak_idx > 0 else min(n_base, arr.size)
-    baseline = float(np.nanmedian(arr[:n_base])) if n_base > 0 else 0.0
-    y = arr - baseline
-    amp = float(y[peak_idx])
-    if not np.isfinite(amp) or amp <= 0:
-        return amp, np.nan
-    half_height = 0.5 * amp
+def _clear_preview_error_status(owner):
+    """Restore the prior status once a preview error no longer applies."""
+    if owner is None:
+        return
+    message = getattr(owner, '_preview_error_status_message', None)
+    if not message:
+        return
+    try:
+        status_bar = owner.statusBar()
+        if status_bar.currentMessage() == message:
+            previous = getattr(owner, '_preview_error_previous_status', '')
+            if previous:
+                status_bar.showMessage(str(previous))
+            else:
+                status_bar.clearMessage()
+    except Exception:
+        pass
+    owner._preview_error_status_message = None
+    owner._preview_error_previous_status = None
 
-    def _cross_time(i0, i1):
-        y0 = float(y[i0] - half_height)
-        y1 = float(y[i1] - half_height)
-        t0 = float(tx[i0])
-        t1 = float(tx[i1])
-        denom = y1 - y0
-        if not np.isfinite(denom) or abs(denom) < 1e-12:
-            return t0
-        frac = float(np.clip(-y0 / denom, 0.0, 1.0))
-        return t0 + frac * (t1 - t0)
 
-    left_t = np.nan
-    for i in range(peak_idx - 1, -1, -1):
-        if y[i] <= half_height <= y[i + 1]:
-            left_t = _cross_time(i, i + 1)
-            break
-    right_t = np.nan
-    for i in range(peak_idx, arr.size - 1):
-        if y[i] >= half_height >= y[i + 1]:
-            right_t = _cross_time(i, i + 1)
-            break
-    fwhm = np.nan
-    if np.isfinite(left_t) and np.isfinite(right_t) and right_t > left_t:
-        fwhm = float(right_t - left_t)
+def _new_staging_path(final_path):
+    """Create an empty staging file beside its final output target."""
+    target = os.path.abspath(os.fspath(final_path))
+    directory = os.path.dirname(target)
+    suffix = os.path.splitext(target)[1] or '.tmp'
+    descriptor, staged_path = tempfile.mkstemp(
+        dir=directory,
+        prefix=f'.{os.path.basename(target)}.staging-',
+        suffix=suffix,
+    )
+    os.close(descriptor)
+    return staged_path
+
+
+def _atomic_publish_files(staged_to_final):
+    """Publish a group of staged files together, restoring old files on error."""
+    pairs = [(os.fspath(staged), os.fspath(final)) for staged, final in staged_to_final]
+    if not pairs:
+        raise ValueError('At least one staged output is required.')
+    final_paths = [os.path.abspath(final) for _, final in pairs]
+    if len(set(final_paths)) != len(final_paths):
+        raise ValueError('Final output paths must be unique.')
+    for staged, _ in pairs:
+        if not os.path.isfile(staged):
+            raise FileNotFoundError(f'Staged output is missing: {staged}')
+
+    backups = {}
+    published = []
+    try:
+        for _, final in pairs:
+            if not os.path.exists(final):
+                continue
+            descriptor, backup = tempfile.mkstemp(
+                dir=os.path.dirname(os.path.abspath(final)),
+                prefix=f'.{os.path.basename(final)}.rollback-',
+            )
+            os.close(descriptor)
+            try:
+                os.replace(final, backup)
+            except Exception:
+                try:
+                    os.remove(backup)
+                except OSError:
+                    pass
+                raise
+            backups[final] = backup
+
+        for staged, final in pairs:
+            os.replace(staged, final)
+            published.append(final)
+    except Exception as publish_error:
+        rollback_errors = []
+        for final in reversed(published):
+            try:
+                if os.path.exists(final):
+                    os.remove(final)
+            except OSError as exc:
+                rollback_errors.append(f'could not remove {final}: {exc}')
+        for final, backup in reversed(list(backups.items())):
+            try:
+                if os.path.exists(final):
+                    os.remove(final)
+                if os.path.exists(backup):
+                    os.replace(backup, final)
+            except OSError as exc:
+                rollback_errors.append(f'could not restore {final} from {backup}: {exc}')
+        if rollback_errors:
+            raise RuntimeError(
+                'Output publication failed and rollback was incomplete: '
+                + '; '.join(rollback_errors)
+            ) from publish_error
+        raise
     else:
-        try:
-            widths, _, left_ips, right_ips = peak_widths(y, [peak_idx], rel_height=0.5)
-            if widths.size > 0 and np.isfinite(widths[0]) and widths[0] > 0:
-                sample_axis = np.arange(arr.size, dtype=float)
-                lt = float(np.interp(float(left_ips[0]), sample_axis, tx))
-                rt = float(np.interp(float(right_ips[0]), sample_axis, tx))
-                if rt > lt:
-                    fwhm = rt - lt
-        except Exception:
-            pass
-    return amp, fwhm
+        for backup in backups.values():
+            try:
+                os.remove(backup)
+            except OSError:
+                pass
+    finally:
+        for staged, _ in pairs:
+            try:
+                if os.path.exists(staged):
+                    os.remove(staged)
+            except OSError:
+                pass
 
+
+def _write_atomic_npz_and_json(npz_target, json_target, npz_payload, json_payload):
+    """Write the paired result archive and settings sidecar before publishing either."""
+    staged_npz = _new_staging_path(npz_target)
+    staged_json = _new_staging_path(json_target)
+    try:
+        np.savez_compressed(staged_npz, **dict(npz_payload))
+        with open(staged_json, 'w', encoding='utf-8') as stream:
+            json.dump(json_payload, stream, indent=2)
+        _atomic_publish_files(
+            [(staged_npz, npz_target), (staged_json, json_target)]
+        )
+    finally:
+        for staged in (staged_npz, staged_json):
+            try:
+                if os.path.exists(staged):
+                    os.remove(staged)
+            except OSError:
+                pass
+
+
+
+# Core signal-processing helpers are imported from utils.processing above.
+# Keep only GUI-specific presentation/statistics helpers in this module.
 
 def _event_fwhm_from_trace(trace, peak_idx, fs, window_ms):
     try:
@@ -1046,94 +668,6 @@ def _event_fwhm_from_trace(trace, peak_idx, fs, window_ms):
         pass
     return np.nan
 
-
-def _select_event_bank(peaks, max_per_cell=None):
-    """Return a deterministic subset of peak indices for stats/SNR/FWHM.
-
-    If number of peaks exceeds `max_per_cell`, select evenly spaced events
-    across the full peak list to keep coverage while ensuring repeatability.
-    """
-    try:
-        arr = np.array(peaks, dtype=int)
-        if arr.size <= 0:
-            return arr
-        if max_per_cell is None:
-            return arr
-        max_n = int(max_per_cell)
-        if max_n <= 0 or arr.size <= max_n:
-            return arr
-        idx = np.linspace(0, arr.size - 1, max_n, dtype=int)
-        return arr[idx]
-    except Exception:
-        try:
-            arr = np.array(peaks, dtype=int)
-            if max_per_cell is None:
-                return arr
-            return arr[:int(max_per_cell)]
-        except Exception:
-            return np.array([], dtype=int)
-
-
-def compute_event_snrs(res, spike_type='CS', fs=1000.0, window_ms=100, max_per_cell=None):
-    """Compute SNRs for events in a single result dict `res`.
-
-    Returns a list of SNRs computed as max(|wave - baseline|)/sigma where baseline
-    is the mean of the first 5 samples of the window. `spike_type` is 'CS' or 'SS'.
-    This helper ensures consistent SNR calculations across summaries and viewers.
-    """
-    snr_list = []
-    if res is None:
-        return snr_list
-    try:
-        half_win = int((window_ms / 2.0) * fs / 1000.0)
-        if spike_type == 'CS':
-            peaks = np.array(res.get('cs_peaks', []), dtype=int)
-            trace = res.get('cs_trace', None)
-            sigma = float(res.get('sigma_cs', 1.0))
-        else:
-            peaks = np.array(res.get('ss_peaks', []), dtype=int)
-            trace = res.get('ss_trace', None)
-            if trace is None:
-                trace = res.get('detrended', None)
-            sigma = float(res.get('raw_sigma', 1.0))
-
-        if trace is None or peaks.size == 0:
-            return snr_list
-
-        chosen = _select_event_bank(peaks, max_per_cell=max_per_cell)
-        for p in chosen:
-            s = int(p - half_win); e = int(p + half_win)
-            if s < 0 or e >= len(trace):
-                continue
-            wave = trace[s:e]
-            if len(wave) != (2 * half_win):
-                continue
-            # local baseline and amplitude
-            baseline = np.mean(wave[:5]) if len(wave) > 5 else 0.0
-            amp = float(np.max(np.abs(wave - baseline)))
-            if sigma == 0:
-                continue
-            snr = amp / float(sigma)
-            snr_list.append(snr)
-    except Exception:
-        pass
-    return snr_list
-
-
-# Rebind processing helpers from extracted utils module (keeps GUI code unchanged).
-from .utils.processing import (
-    TEMPLATE_TARGET_FS,
-    _build_parallel_template_banks,
-    _filter_peaks_by_reference,
-    _resample_template_to_fs,
-    apply_frame_processing,
-    compute_event_snrs,
-    get_interpolated_wave,
-    get_wave_stats,
-    process_cell_simple,
-    process_cell_template_matching,
-    _select_event_bank,
-)
 
 
 # -------------------- GUI Application --------------------
@@ -1166,6 +700,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.selected_session = None
         self.selected_cell = 0
         self._denoise_cache = {}
+        self._detection_running = False
+        self._last_session_load_failures = []
 
         # Baseline correction params
         self.baseline_params = {
@@ -1780,15 +1316,17 @@ class MainWindow(QtWidgets.QMainWindow):
             sessions_done, total_cells = self.run_detection_all(two_step=True, force_detection_method='Template Matching')
             try:
                 sessions_with_results = 0
-                for sname, data in self.loaded_sessions.items():
-                    if isinstance(data, dict) and 'results' in data and any([r is not None for r in data.get('results', [])]):
+                completed_names = set(getattr(self, '_last_detection_completed_sessions', []))
+                for sname in completed_names:
+                    data = self.loaded_sessions.get(sname)
+                    if _session_has_complete_detection_results(data):
                         sessions_with_results += 1
                 if sessions_with_results > 0:
                     self.text_stats.append(f'Two-step detection finished: {sessions_with_results} sessions, results available for viewing')
                     self._scroll_info_to_bottom()
-                    if self.selected_session in self.loaded_sessions:
+                    if self.selected_session in completed_names:
                         d = self.loaded_sessions.get(self.selected_session)
-                        if d and isinstance(d, dict) and 'results' in d and any([r is not None for r in d.get('results', [])]):
+                        if _session_has_complete_detection_results(d):
                             self.open_detection_viewer()
                 else:
                     self.text_stats.append(f'Two-step detection finished: {sessions_done} sessions, {total_cells} cells processed (no valid results)')
@@ -1981,7 +1519,15 @@ class MainWindow(QtWidgets.QMainWindow):
         corrected = raw_proc - baseline
         return np.asarray(corrected, dtype=float), t, fs
 
-    def _get_waveform_source_trace_for_stats(self, sdata, cell_idx):
+    def _get_waveform_source_trace_for_stats(
+        self,
+        sdata,
+        cell_idx,
+        params_override=None,
+        baseline_params_override=None,
+        avg_frames_override=None,
+        frame_mode_override=None,
+    ):
         """Return a unified waveform source trace for SNR/FWHM stats.
 
         Uses the corrected original trace, not the denoised detection trace, so
@@ -1996,12 +1542,43 @@ class MainWindow(QtWidgets.QMainWindow):
                 return None
             fs = float(sdata.get('fs', 1000.0))
             raw_cell = np.asarray(raw_mat[:, i], dtype=float)
-            frames = int(self.spin_avg_frames.value()) if hasattr(self, 'spin_avg_frames') else 0
-            mode = self._get_frame_processing_mode() if hasattr(self, '_get_frame_processing_mode') else 'Rolling average'
-            raw_proc = apply_frame_processing(raw_cell, frames=frames, mode=mode)
-            baseline = self.compute_baseline(raw_proc, fs) if hasattr(self, 'compute_baseline') else np.zeros_like(raw_proc)
+            run_context = sdata.get('detection_run_context', {})
+            if not isinstance(run_context, dict):
+                run_context = {}
+            if params_override is None and isinstance(run_context.get('params'), dict):
+                params_override = run_context['params']
+            if baseline_params_override is None and isinstance(run_context.get('baseline_params'), dict):
+                baseline_params_override = run_context['baseline_params']
+            if avg_frames_override is None and 'avg_frames' in run_context:
+                avg_frames_override = run_context['avg_frames']
+            if frame_mode_override is None and 'frame_processing_mode' in run_context:
+                frame_mode_override = run_context['frame_processing_mode']
+            run_params = self.params if params_override is None else params_override
+
+            stored_processed = np.asarray(sdata.get('processed_raw_data', np.array([])))
+            stored_baseline = np.asarray(sdata.get('baseline_traces', np.array([])))
+            if stored_processed.shape == raw_mat.shape and stored_baseline.shape == raw_mat.shape:
+                raw_proc = np.asarray(stored_processed[:, i], dtype=float)
+                baseline = np.asarray(stored_baseline[:, i], dtype=float)
+            else:
+                frames = (
+                    int(self.spin_avg_frames.value())
+                    if avg_frames_override is None and hasattr(self, 'spin_avg_frames')
+                    else int(avg_frames_override or 0)
+                )
+                mode = (
+                    self._get_frame_processing_mode()
+                    if frame_mode_override is None and hasattr(self, '_get_frame_processing_mode')
+                    else str(frame_mode_override or 'Rolling average')
+                )
+                raw_proc = apply_frame_processing(raw_cell, frames=frames, mode=mode)
+                baseline = self.compute_baseline(
+                    raw_proc,
+                    fs,
+                    baseline_params=baseline_params_override,
+                ) if hasattr(self, 'compute_baseline') else np.zeros_like(raw_proc)
             trace = np.asarray(raw_proc - baseline, dtype=float)
-            if bool(self.params.get('NEGATIVE_GOING', True)):
+            if bool(run_params.get('NEGATIVE_GOING', True)):
                 trace = -np.asarray(trace, dtype=float)
             return np.asarray(trace, dtype=float)
         except Exception:
@@ -2184,17 +1761,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 # Determine which sessions actually produced results
                 sessions_with_results = 0
                 cells_processed = 0
-                for sname, data in self.loaded_sessions.items():
-                    if isinstance(data, dict) and 'results' in data and any([r is not None for r in data.get('results', [])]):
+                completed_names = set(getattr(self, '_last_detection_completed_sessions', []))
+                for sname in completed_names:
+                    data = self.loaded_sessions.get(sname)
+                    if _session_has_complete_detection_results(data):
                         sessions_with_results += 1
                         cells_processed += len(data.get('results', []))
                 if sessions_with_results > 0:
                     self.text_stats.append(f'Detection finished: {sessions_with_results} sessions, results available for viewing')
                     self._scroll_info_to_bottom()
                     # open viewer for selected session if it has results
-                    if self.selected_session in self.loaded_sessions:
+                    if self.selected_session in completed_names:
                         d = self.loaded_sessions.get(self.selected_session)
-                        if d and isinstance(d, dict) and 'results' in d and any([r is not None for r in d.get('results', [])]):
+                        if _session_has_complete_detection_results(d):
                             self.open_detection_viewer()
                         else:
                             self.text_stats.append('Selected session has no valid results to view.')
@@ -2272,27 +1851,28 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         self.update_plot()
 
-    def _get_denoise_config(self):
+    def _get_denoise_config(self, params_override=None):
+        run_params = self.params if params_override is None else params_override
         cfg = default_denoise_config()
         cfg.update({
-            'enabled': bool(self.params.get('DENOISE_ENABLED', False)),
-            'apply_to_cs': bool(self.params.get('DENOISE_APPLY_TO_CS', False)),
-            'f_min_hz': float(self.params.get('DENOISE_F_MIN_HZ', cfg['f_min_hz'])),
-            'f_max_hz': float(self.params.get('DENOISE_F_MAX_HZ', cfg['f_max_hz'])),
-            'n_freqs': int(self.params.get('DENOISE_N_FREQS', cfg['n_freqs'])),
-            'max_clusters': int(self.params.get('DENOISE_MAX_CLUSTERS', cfg['max_clusters'])),
-            'min_clusters': int(self.params.get('DENOISE_MIN_CLUSTERS', cfg['min_clusters'])),
-            'max_pca_components': int(self.params.get('DENOISE_MAX_PCA_COMPONENTS', cfg['max_pca_components'])),
-            'threshold_sigma': float(self.params.get('DENOISE_THRESHOLD_SIGMA', cfg['threshold_sigma'])),
-            'attenuation_min': float(self.params.get('DENOISE_ATTENUATION_MIN', cfg['attenuation_min'])),
-            'soft_threshold': bool(self.params.get('DENOISE_SOFT_THRESHOLD', cfg['soft_threshold'])),
-            'moving_cycles': float(self.params.get('DENOISE_MOVING_CYCLES', cfg['moving_cycles'])),
-            'max_timepoints_for_clustering': int(self.params.get('DENOISE_MAX_TIMEPOINTS_FOR_CLUSTERING', cfg['max_timepoints_for_clustering'])),
-            'event_refine_enabled': bool(self.params.get('DENOISE_EVENT_REFINE_ENABLED', cfg['event_refine_enabled'])),
-            'event_refine_window_ms': float(self.params.get('DENOISE_EVENT_REFINE_WINDOW_MS', cfg['event_refine_window_ms'])),
-            'event_refine_sigma': float(self.params.get('DENOISE_EVENT_REFINE_SIGMA', cfg['event_refine_sigma'])),
-            'event_refine_pc1_z_cutoff': float(self.params.get('DENOISE_EVENT_REFINE_PC1_Z_CUTOFF', cfg['event_refine_pc1_z_cutoff'])),
-            'event_refine_attenuation': float(self.params.get('DENOISE_EVENT_REFINE_ATTENUATION', cfg['event_refine_attenuation'])),
+            'enabled': bool(run_params.get('DENOISE_ENABLED', False)),
+            'apply_to_cs': bool(run_params.get('DENOISE_APPLY_TO_CS', False)),
+            'f_min_hz': float(run_params.get('DENOISE_F_MIN_HZ', cfg['f_min_hz'])),
+            'f_max_hz': float(run_params.get('DENOISE_F_MAX_HZ', cfg['f_max_hz'])),
+            'n_freqs': int(run_params.get('DENOISE_N_FREQS', cfg['n_freqs'])),
+            'max_clusters': int(run_params.get('DENOISE_MAX_CLUSTERS', cfg['max_clusters'])),
+            'min_clusters': int(run_params.get('DENOISE_MIN_CLUSTERS', cfg['min_clusters'])),
+            'max_pca_components': int(run_params.get('DENOISE_MAX_PCA_COMPONENTS', cfg['max_pca_components'])),
+            'threshold_sigma': float(run_params.get('DENOISE_THRESHOLD_SIGMA', cfg['threshold_sigma'])),
+            'attenuation_min': float(run_params.get('DENOISE_ATTENUATION_MIN', cfg['attenuation_min'])),
+            'soft_threshold': bool(run_params.get('DENOISE_SOFT_THRESHOLD', cfg['soft_threshold'])),
+            'moving_cycles': float(run_params.get('DENOISE_MOVING_CYCLES', cfg['moving_cycles'])),
+            'max_timepoints_for_clustering': int(run_params.get('DENOISE_MAX_TIMEPOINTS_FOR_CLUSTERING', cfg['max_timepoints_for_clustering'])),
+            'event_refine_enabled': bool(run_params.get('DENOISE_EVENT_REFINE_ENABLED', cfg['event_refine_enabled'])),
+            'event_refine_window_ms': float(run_params.get('DENOISE_EVENT_REFINE_WINDOW_MS', cfg['event_refine_window_ms'])),
+            'event_refine_sigma': float(run_params.get('DENOISE_EVENT_REFINE_SIGMA', cfg['event_refine_sigma'])),
+            'event_refine_pc1_z_cutoff': float(run_params.get('DENOISE_EVENT_REFINE_PC1_Z_CUTOFF', cfg['event_refine_pc1_z_cutoff'])),
+            'event_refine_attenuation': float(run_params.get('DENOISE_EVENT_REFINE_ATTENUATION', cfg['event_refine_attenuation'])),
         })
         return cfg
 
@@ -2436,29 +2016,10 @@ class MainWindow(QtWidgets.QMainWindow):
             QMessageBox.critical(self, 'Save Settings Error', str(e))
 
     def _sync_detection_controls_to_params(self):
-        try:
-            if hasattr(self, 'spin_cs_low'):
-                self.params['CS_LOW_CUT_HZ'] = float(self.spin_cs_low.value())
-            if hasattr(self, 'spin_cs_high'):
-                self.params['CS_HIGH_CUT_HZ'] = float(self.spin_cs_high.value())
-            if hasattr(self, 'spin_cs_thresh'):
-                self.params['CS_THRESHOLD_SIGMA'] = float(self.spin_cs_thresh.value())
-            if hasattr(self, 'spin_ss_low'):
-                self.params['SS_LOW_CUT_HZ'] = float(self.spin_ss_low.value())
-            if hasattr(self, 'spin_ss_high'):
-                self.params['SS_HIGH_CUT_HZ'] = float(self.spin_ss_high.value())
-            if hasattr(self, 'spin_ss_thresh'):
-                self.params['SS_THRESHOLD_SIGMA'] = float(self.spin_ss_thresh.value())
-            if hasattr(self, 'spin_ss_mind'):
-                self.params['SS_MIN_DIST_MS'] = float(self.spin_ss_mind.value())
-            if hasattr(self, 'spin_ss_blank'):
-                self.params['SS_BLANK_MS'] = float(self.spin_ss_blank.value())
-            if hasattr(self, 'spin_cs_order'):
-                self.params['CS_FILTER_ORDER'] = int(self.spin_cs_order.value())
-            if hasattr(self, 'spin_ss_order'):
-                self.params['SS_FILTER_ORDER'] = int(self.spin_ss_order.value())
-        except Exception:
-            pass
+        _sync_control_bindings_to_params(self, self.params)
+
+    def _apply_detection_params_to_controls(self):
+        _apply_params_to_control_bindings(self, self.params)
 
     def load_all_settings(self):
         try:
@@ -2524,26 +2085,8 @@ class MainWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
-            try:
-                self.spin_cs_low.setValue(float(self.params.get('CS_LOW_CUT_HZ', self.spin_cs_low.value())))
-                self.spin_cs_high.setValue(float(self.params.get('CS_HIGH_CUT_HZ', self.spin_cs_high.value())))
-                self.spin_cs_thresh.setValue(float(self.params.get('CS_THRESHOLD_SIGMA', self.spin_cs_thresh.value())))
-                self.spin_ss_low.setValue(float(self.params.get('SS_LOW_CUT_HZ', self.spin_ss_low.value())))
-                self.spin_ss_high.setValue(float(self.params.get('SS_HIGH_CUT_HZ', self.spin_ss_high.value())))
-                self.spin_ss_thresh.setValue(float(self.params.get('SS_THRESHOLD_SIGMA', self.spin_ss_thresh.value())))
-                self.spin_ss_mind.setValue(float(self.params.get('SS_MIN_DIST_MS', self.spin_ss_mind.value())))
-                self.spin_ss_blank.setValue(float(self.params.get('SS_BLANK_MS', self.spin_ss_blank.value())))
-                self.combo_frame_processing.setCurrentText(str(self.params.get('FRAME_PROCESSING_MODE', self.combo_frame_processing.currentText())))
-                self.combo_template_method.setCurrentText(str(self.params.get('TEMPLATE_MATCH_METHOD', self.combo_template_method.currentText())))
-                self.spin_template_cs_sigma.setValue(float(self.params.get('TEMPLATE_CS_SIGMA', self.spin_template_cs_sigma.value())))
-                self.spin_template_ss_sigma.setValue(float(self.params.get('TEMPLATE_SS_SIGMA', self.spin_template_ss_sigma.value())))
-                self.chk_local_baseline.setChecked(bool(self.params.get('LOCAL_BASELINE', self.chk_local_baseline.isChecked())))
-                self.spin_local_ss_ms.setValue(float(self.params.get('LOCAL_BASELINE_SS_MS', self.spin_local_ss_ms.value())))
-                self.spin_local_cs_ms.setValue(float(self.params.get('LOCAL_BASELINE_CS_MS', self.spin_local_cs_ms.value())))
-                self.chk_detection_override.setChecked(bool(self.params.get('DETECTION_OVERRIDE', self.chk_detection_override.isChecked())))
-                self.chk_denoise.setChecked(bool(self.params.get('DENOISE_ENABLED', self.chk_denoise.isChecked())))
-            except Exception:
-                pass
+            self._apply_detection_params_to_controls()
+            self._sync_detection_controls_to_params()
 
             try:
                 if hasattr(self, 'tabs_detection') and self.tabs_detection is not None:
@@ -2567,6 +2110,13 @@ class MainWindow(QtWidgets.QMainWindow):
             QMessageBox.critical(self, 'Load Settings Error', str(e))
 
     def select_folder(self):
+        if getattr(self, '_detection_running', False):
+            QMessageBox.warning(
+                self,
+                'Detection in progress',
+                'Wait for the current detection run to finish before changing folders.',
+            )
+            return
         folder = QFileDialog.getExistingDirectory(self, 'Select Master Folder', os.path.expanduser('~'))
         if folder:
             self.master_folder = folder
@@ -2655,28 +2205,64 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.exec()
 
     def run_detection_all(self, two_step=False, force_detection_method=None):
-        if not self.sessions:
+        """Run one non-reentrant detection job with a frozen run configuration."""
+        if getattr(self, '_detection_running', False):
+            QMessageBox.warning(
+                self,
+                'Detection already running',
+                'Wait for the current detection run to finish before starting another.',
+            )
+            return 0, 0
+        self._detection_running = True
+        try:
+            return self._run_detection_all_impl(
+                two_step=two_step,
+                force_detection_method=force_detection_method,
+            )
+        finally:
+            self._detection_running = False
+
+    def _run_detection_all_impl(self, two_step=False, force_detection_method=None):
+        self._last_detection_completed_sessions = []
+        run_sessions = list(self.sessions)
+        run_session_names = list(self.session_names)
+        run_master_folder = str(getattr(self, 'master_folder', '') or os.getcwd())
+        if not run_sessions:
             QMessageBox.warning(self, 'No data', 'No sessions loaded. Select a folder first.')
             return 0, 0
 
         detection_method = force_detection_method if force_detection_method is not None else self.params.get('DETECTION_METHOD', 'Threshold')
+        effective_params = _effective_detection_params(
+            self.params,
+            detection_method,
+            two_step,
+        )
+        run_baseline_params = copy.deepcopy(dict(self.baseline_params))
+        run_avg_frames = int(self.spin_avg_frames.value()) if hasattr(self, 'spin_avg_frames') else 0
+        run_frame_mode = self._get_frame_processing_mode()
+        effective_params['FRAME_PROCESSING_MODE'] = run_frame_mode
+        run_template_store = _freeze_template_store(self.template_store)
+        run_template_provenance = _template_store_provenance(run_template_store)
+        run_denoise_config = self._get_denoise_config(effective_params)
         if detection_method == 'Template Matching':
-            cs_n = len(self.template_store.get('cs_templates', []))
-            ss_n = len(self.template_store.get('ss_templates', []))
+            cs_n = len(run_template_store.get('cs_templates', []))
+            ss_n = len(run_template_store.get('ss_templates', []))
             if cs_n == 0 and ss_n == 0:
                 QMessageBox.warning(self, 'Templates missing', 'Template Matching is selected, but no CS/SS template is loaded.')
                 return 0, 0
 
-        if len(self.session_names) < len(self.sessions):
-            self.session_names = [
-                self.session_names[i] if i < len(self.session_names) and self.session_names[i] else os.path.basename(p)
-                for i, p in enumerate(self.sessions)
+        if len(run_session_names) < len(run_sessions):
+            run_session_names = [
+                run_session_names[i]
+                if i < len(run_session_names) and run_session_names[i]
+                else os.path.basename(path)
+                for i, path in enumerate(run_sessions)
             ]
 
         # Ensure all sessions from the session list are loaded into memory
-        for idx, session_path in enumerate(self.sessions):
+        for idx, session_path in enumerate(run_sessions):
             try:
-                session_name = self.session_names[idx]
+                session_name = run_session_names[idx]
             except Exception:
                 session_name = os.path.basename(session_path)
             if session_name not in self.loaded_sessions:
@@ -2684,10 +2270,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 if d is not None:
                     self.loaded_sessions[session_name] = d
 
+        run_loaded_sessions = {
+            name: self.loaded_sessions.get(name)
+            for name in run_session_names
+        }
+
         total_cells = 0
         sessions_done = 0
         n_saved_main = 0
         n_saved_temp = 0
+        session_failures = []
 
         # Aggregation containers for global statistics across all sessions/cells
         global_cs_rates = []
@@ -2696,20 +2288,23 @@ class MainWindow(QtWidgets.QMainWindow):
         global_ss_snrs = []
         global_cs_fwhm = []
         global_ss_fwhm = []
+        global_channel_attempted = {'CS': 0, 'SS': 0}
 
         session_items = []
-        for idx, session_path in enumerate(self.sessions):
+        for idx, session_path in enumerate(run_sessions):
             try:
-                sname = self.session_names[idx]
+                sname = run_session_names[idx]
             except Exception:
                 sname = os.path.basename(session_path)
             session_items.append((idx, sname))
 
         n_sessions = len(session_items)
         for sess_idx, sname in session_items:
-            data = self.loaded_sessions.get(sname, None)
+            data = run_loaded_sessions.get(sname, None)
             if data is None:
+                session_failures.append((sname, 'session could not be loaded'))
                 continue
+            _invalidate_detection_session(data)
             try:
                 # announce session start
                 try:
@@ -2720,18 +2315,33 @@ class MainWindow(QtWidgets.QMainWindow):
                 except Exception:
                     pass
                 fs = float(data['fs'])
-                n_cells = data['raw_data'].shape[1]
+                raw_matrix = np.asarray(data['raw_data'])
+                if raw_matrix.ndim != 2:
+                    raise ValueError(f'raw_data must be two-dimensional, got shape {raw_matrix.shape}.')
+                n_samples, n_cells = raw_matrix.shape
+                time_axis_ms = _validated_time_axis_ms(data['time_ms'], n_samples)
                 data['results'] = [None] * n_cells
-                data['spike_times_cs'] = [np.array([])] * n_cells
-                data['spike_times_ss'] = [np.array([])] * n_cells
+                data['spike_times_cs'] = [np.array([], dtype=float) for _ in range(n_cells)]
+                data['spike_times_ss'] = [np.array([], dtype=float) for _ in range(n_cells)]
+                data['cs_detection_attempted'] = [False] * n_cells
+                data['ss_detection_attempted'] = [False] * n_cells
+                data['cs_detection_status'] = ['not_run'] * n_cells
+                data['ss_detection_status'] = ['not_run'] * n_cells
                 for i in range(n_cells):
                     raw = data['raw_data'][:, i]
                     # apply averaging if requested in UI (applies to detection)
-                    frames = int(self.spin_avg_frames.value()) if hasattr(self, 'spin_avg_frames') else 0
-                    raw_proc = apply_frame_processing(raw, frames=frames, mode=self._get_frame_processing_mode())
+                    raw_proc = apply_frame_processing(
+                        raw,
+                        frames=run_avg_frames,
+                        mode=run_frame_mode,
+                    )
                     # compute GUI baseline on processed (averaged) signal and provide detrended to detection
                     try:
-                        baseline_gui = self.compute_baseline(raw_proc, fs)
+                        baseline_gui = self.compute_baseline(
+                            raw_proc,
+                            fs,
+                            baseline_params=run_baseline_params,
+                        )
                         detrended_gui = raw_proc - baseline_gui
                     except Exception:
                         baseline_gui = np.zeros_like(raw_proc)
@@ -2739,67 +2349,79 @@ class MainWindow(QtWidgets.QMainWindow):
                     denoise_meta = {'ok': False, 'error': 'disabled'}
                     detrended_for_ss = detrended_gui
                     detrended_for_cs = detrended_gui
-                    if bool(self.params.get('DENOISE_ENABLED', False)):
+                    if bool(effective_params.get('DENOISE_ENABLED', False)):
                         try:
-                            denoise_key = (sname, i, 'detect')
-                            denoised_gui, denoise_meta = self._apply_denoise_trace(detrended_gui, fs, cache_key=denoise_key)
+                            denoised_gui, denoise_meta = adaptive_wavelet_denoise(
+                                detrended_gui,
+                                fs,
+                                cfg=run_denoise_config,
+                            )
+                            if not bool(denoise_meta.get('ok', False)):
+                                reason = denoise_meta.get('error', 'unknown denoising error')
+                                raise RuntimeError(str(reason))
                             detrended_for_ss = denoised_gui
-                            if bool(self.params.get('DENOISE_APPLY_TO_CS', False)):
+                            if bool(effective_params.get('DENOISE_APPLY_TO_CS', False)):
                                 detrended_for_cs = denoised_gui
                         except Exception as e:
-                            denoise_meta = {'ok': False, 'error': str(e)}
+                            raise RuntimeError(
+                                f'Denoising was enabled but failed for cell {i}: {e}'
+                            ) from e
                     # ensure detrended provided to detection matches negative-going setting
-                    sign = -1.0 if self.params.get('NEGATIVE_GOING', True) else 1.0
+                    sign = -1.0 if effective_params.get('NEGATIVE_GOING', True) else 1.0
                     pre_detr = detrended_gui * sign
                     pre_detr_cs = detrended_for_cs * sign
                     pre_detr_ss = detrended_for_ss * sign
                     if detection_method == 'Template Matching':
                         res_tm = process_cell_template_matching(
                             raw_proc, fs,
-                            template_cs_bank=self.template_store.get('cs_templates', []),
-                            template_ss_bank=self.template_store.get('ss_templates', []),
-                            template_cs_fs_bank=self.template_store.get('fs_cs', []),
-                            template_ss_fs_bank=self.template_store.get('fs_ss', []),
-                            negative_going=self.params.get('NEGATIVE_GOING', True),
-                            cs_low_cut=self.params.get('CS_LOW_CUT_HZ', 0.0),
-                            cs_high_cut=self.params.get('CS_HIGH_CUT_HZ', 150.0),
-                            cs_thresh_sigma=self.params.get('TEMPLATE_CS_SIGMA', 6.0),
-                            cs_min_dist_ms=self.params.get('CS_MIN_DIST_MS', 25.0),
-                            cs_min_fwhm_ms=self.params.get('CS_MIN_FWHM_MS', 4.0),
-                            ss_low_cut=self.params.get('SS_LOW_CUT_HZ', 0.0),
-                            ss_high_cut=self.params.get('SS_HIGH_CUT_HZ', 0.0),
-                            ss_thresh_sigma=self.params.get('TEMPLATE_SS_SIGMA', 4.0),
-                            ss_min_dist_ms=self.params.get('SS_MIN_DIST_MS', 4.0),
-                            ss_blank_ms=self.params.get('SS_BLANK_MS', 18.0),
-                            template_match_method=self.params.get('TEMPLATE_MATCH_METHOD', 'LLR Probability Vector'),
-                            parallel_match=bool(self.params.get('TEMPLATE_PARALLEL', False)),
-                            initial_blank_ms=self.params.get('INITIAL_BLANK_MS', 150.0),
+                            template_cs_bank=run_template_store.get('cs_templates', []),
+                            template_ss_bank=run_template_store.get('ss_templates', []),
+                            template_cs_fs_bank=run_template_store.get('fs_cs', []),
+                            template_ss_fs_bank=run_template_store.get('fs_ss', []),
+                            negative_going=effective_params.get('NEGATIVE_GOING', True),
+                            cs_low_cut=effective_params.get('CS_LOW_CUT_HZ', 0.0),
+                            cs_high_cut=effective_params.get('CS_HIGH_CUT_HZ', 150.0),
+                            cs_thresh_sigma=effective_params.get('TEMPLATE_CS_SIGMA', 6.0),
+                            cs_min_dist_ms=effective_params.get('CS_MIN_DIST_MS', 25.0),
+                            cs_min_fwhm_ms=effective_params.get('CS_MIN_FWHM_MS', 4.0),
+                            ss_low_cut=effective_params.get('SS_LOW_CUT_HZ', 0.0),
+                            ss_high_cut=effective_params.get('SS_HIGH_CUT_HZ', 0.0),
+                            ss_thresh_sigma=effective_params.get('TEMPLATE_SS_SIGMA', 4.0),
+                            ss_min_dist_ms=effective_params.get('SS_MIN_DIST_MS', 4.0),
+                            ss_blank_ms=effective_params.get('SS_BLANK_MS', 18.0),
+                            template_match_method=effective_params.get('TEMPLATE_MATCH_METHOD', 'LLR Probability Vector'),
+                            parallel_match=bool(effective_params.get('TEMPLATE_PARALLEL', False)),
+                            initial_blank_ms=effective_params.get('INITIAL_BLANK_MS', 150.0),
                             use_preprocessed=True, pre_detrended=pre_detr, pre_baseline=baseline_gui,
                             pre_detrended_cs=pre_detr_cs, pre_detrended_ss=pre_detr_ss,
-                            cs_order=int(self.params.get('CS_FILTER_ORDER', 4)),
-                            ss_order=int(self.params.get('SS_FILTER_ORDER', 4))
+                            cs_order=int(effective_params.get('CS_FILTER_ORDER', 4)),
+                            ss_order=int(effective_params.get('SS_FILTER_ORDER', 4))
                         )
                         if bool(two_step):
+                            cs_template_attempted = _result_channel_attempted(res_tm, 'CS')
+                            ss_template_attempted = _result_channel_attempted(res_tm, 'SS')
                             res_simple = process_cell_simple(raw_proc, fs,
-                                                             negative_going=self.params.get('NEGATIVE_GOING', True),
-                                                             cs_low_cut=self.params.get('CS_LOW_CUT_HZ', 0.0),
-                                                             cs_high_cut=self.params.get('CS_HIGH_CUT_HZ', 150.0),
-                                                             cs_thresh_sigma=self.params.get('CS_THRESHOLD_SIGMA', 6.0),
-                                                             cs_min_dist_ms=self.params.get('CS_MIN_DIST_MS', 25.0),
-                                                             cs_min_fwhm_ms=self.params.get('CS_MIN_FWHM_MS', 4.0),
-                                                             ss_low_cut=self.params.get('SS_LOW_CUT_HZ', 0.0),
-                                                             ss_high_cut=self.params.get('SS_HIGH_CUT_HZ', 0.0),
-                                                             ss_thresh_sigma=self.params.get('SS_THRESHOLD_SIGMA', 2.5),
-                                                             ss_min_dist_ms=self.params.get('SS_MIN_DIST_MS', 4.0),
-                                                             ss_blank_ms=self.params.get('SS_BLANK_MS', 18.0),
-                                                             initial_blank_ms=self.params.get('INITIAL_BLANK_MS', 150.0),
+                                                             negative_going=effective_params.get('NEGATIVE_GOING', True),
+                                                             cs_low_cut=effective_params.get('CS_LOW_CUT_HZ', 0.0) if cs_template_attempted else 0.0,
+                                                             cs_high_cut=effective_params.get('CS_HIGH_CUT_HZ', 150.0) if cs_template_attempted else 0.0,
+                                                             cs_thresh_sigma=effective_params.get('CS_THRESHOLD_SIGMA', 6.0),
+                                                             cs_min_dist_ms=effective_params.get('CS_MIN_DIST_MS', 25.0),
+                                                             cs_min_fwhm_ms=effective_params.get('CS_MIN_FWHM_MS', 4.0),
+                                                             ss_low_cut=effective_params.get('SS_LOW_CUT_HZ', 0.0) if ss_template_attempted else 0.0,
+                                                             ss_high_cut=effective_params.get('SS_HIGH_CUT_HZ', 0.0) if ss_template_attempted else 0.0,
+                                                             ss_thresh_sigma=effective_params.get('SS_THRESHOLD_SIGMA', 2.5),
+                                                             ss_min_dist_ms=effective_params.get('SS_MIN_DIST_MS', 4.0),
+                                                             ss_blank_ms=effective_params.get('SS_BLANK_MS', 18.0),
+                                                             initial_blank_ms=effective_params.get('INITIAL_BLANK_MS', 150.0),
                                                              use_preprocessed=True, pre_detrended=pre_detr, pre_baseline=baseline_gui,
                                                              pre_detrended_cs=pre_detr_cs, pre_detrended_ss=pre_detr_ss,
-                                                             cs_order=int(self.params.get('CS_FILTER_ORDER', 4)),
-                                                             ss_order=int(self.params.get('SS_FILTER_ORDER', 4)),
-                                                             local_baseline=bool(self.params.get('LOCAL_BASELINE', False)),
-                                                             local_baseline_cs_ms=float(self.params.get('LOCAL_BASELINE_CS_MS', 200.0)),
-                                                             local_baseline_ss_ms=float(self.params.get('LOCAL_BASELINE_SS_MS', 50.0)))
+                                                             cs_order=int(effective_params.get('CS_FILTER_ORDER', 4)),
+                                                             ss_order=int(effective_params.get('SS_FILTER_ORDER', 4)),
+                                                             local_baseline=bool(effective_params.get('LOCAL_BASELINE', False)),
+                                                             local_baseline_cs_ms=float(effective_params.get('LOCAL_BASELINE_CS_MS', 200.0)),
+                                                             local_baseline_ss_ms=float(effective_params.get('LOCAL_BASELINE_SS_MS', 50.0)),
+                                                             detect_cs=cs_template_attempted,
+                                                             detect_ss=ss_template_attempted)
                             tol_cs = max(1, int(round((2.0 / 1000.0) * fs)))
                             tol_ss = max(1, int(round((1.0 / 1000.0) * fs)))
                             cs_keep = _filter_peaks_by_reference(res_tm.get('cs_peaks', []), res_simple.get('cs_peaks', []), tol_cs)
@@ -2818,8 +2440,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                 res['ss_simple_threshold_trace'] = np.asarray(res_simple.get('ss_threshold_trace', np.array([])), dtype=float)
                                 res['simple_local_baseline'] = True
                             else:
-                                res['cs_simple_threshold_used'] = float(self.params.get('CS_THRESHOLD_SIGMA', 6.0) * res.get('cs_simple_sigma', np.nan)) if np.isfinite(res.get('cs_simple_sigma', np.nan)) else np.nan
-                                res['ss_simple_threshold_used'] = float(self.params.get('SS_THRESHOLD_SIGMA', 2.5) * res.get('ss_simple_sigma', np.nan)) if np.isfinite(res.get('ss_simple_sigma', np.nan)) else np.nan
+                                res['cs_simple_threshold_used'] = float(effective_params.get('CS_THRESHOLD_SIGMA', 6.0) * res.get('cs_simple_sigma', np.nan)) if np.isfinite(res.get('cs_simple_sigma', np.nan)) else np.nan
+                                res['ss_simple_threshold_used'] = float(effective_params.get('SS_THRESHOLD_SIGMA', 2.5) * res.get('ss_simple_sigma', np.nan)) if np.isfinite(res.get('ss_simple_sigma', np.nan)) else np.nan
                                 res['simple_local_baseline'] = False
                             res['two_step_enabled'] = True
                             res['det_method'] = f"{res_tm.get('det_method', 'Template Matching')} + Two-step"
@@ -2828,36 +2450,40 @@ class MainWindow(QtWidgets.QMainWindow):
                             res['two_step_enabled'] = False
                     else:
                         res = process_cell_simple(raw_proc, fs,
-                                                  negative_going=self.params.get('NEGATIVE_GOING', True),
-                                                  cs_low_cut=self.params.get('CS_LOW_CUT_HZ', 0.0),
-                                                  cs_high_cut=self.params.get('CS_HIGH_CUT_HZ', 150.0),
-                                                  cs_thresh_sigma=self.params.get('CS_THRESHOLD_SIGMA', 6.0),
-                                                  cs_min_dist_ms=self.params.get('CS_MIN_DIST_MS', 25.0),
-                                                  cs_min_fwhm_ms=self.params.get('CS_MIN_FWHM_MS', 4.0),
-                                                  ss_low_cut=self.params.get('SS_LOW_CUT_HZ', 0.0),
-                                                  ss_high_cut=self.params.get('SS_HIGH_CUT_HZ', 0.0),
-                                                  ss_thresh_sigma=self.params.get('SS_THRESHOLD_SIGMA', 2.5),
-                                                  ss_min_dist_ms=self.params.get('SS_MIN_DIST_MS', 4.0),
-                                                  ss_blank_ms=self.params.get('SS_BLANK_MS', 18.0),
-                                                  initial_blank_ms=self.params.get('INITIAL_BLANK_MS', 150.0),
+                                                  negative_going=effective_params.get('NEGATIVE_GOING', True),
+                                                  cs_low_cut=effective_params.get('CS_LOW_CUT_HZ', 0.0),
+                                                  cs_high_cut=effective_params.get('CS_HIGH_CUT_HZ', 150.0),
+                                                  cs_thresh_sigma=effective_params.get('CS_THRESHOLD_SIGMA', 6.0),
+                                                  cs_min_dist_ms=effective_params.get('CS_MIN_DIST_MS', 25.0),
+                                                  cs_min_fwhm_ms=effective_params.get('CS_MIN_FWHM_MS', 4.0),
+                                                  ss_low_cut=effective_params.get('SS_LOW_CUT_HZ', 0.0),
+                                                  ss_high_cut=effective_params.get('SS_HIGH_CUT_HZ', 0.0),
+                                                  ss_thresh_sigma=effective_params.get('SS_THRESHOLD_SIGMA', 2.5),
+                                                  ss_min_dist_ms=effective_params.get('SS_MIN_DIST_MS', 4.0),
+                                                  ss_blank_ms=effective_params.get('SS_BLANK_MS', 18.0),
+                                                  initial_blank_ms=effective_params.get('INITIAL_BLANK_MS', 150.0),
                                                   use_preprocessed=True, pre_detrended=pre_detr, pre_baseline=baseline_gui,
                                                   pre_detrended_cs=pre_detr_cs, pre_detrended_ss=pre_detr_ss,
-                                                  cs_order=int(self.params.get('CS_FILTER_ORDER', 4)),
-                                                  ss_order=int(self.params.get('SS_FILTER_ORDER', 4)),
-                                                  local_baseline=bool(self.params.get('LOCAL_BASELINE', False)),
-                                                  local_baseline_cs_ms=float(self.params.get('LOCAL_BASELINE_CS_MS', 200.0)),
-                                                  local_baseline_ss_ms=float(self.params.get('LOCAL_BASELINE_SS_MS', 50.0)))
+                                                  cs_order=int(effective_params.get('CS_FILTER_ORDER', 4)),
+                                                  ss_order=int(effective_params.get('SS_FILTER_ORDER', 4)),
+                                                  local_baseline=bool(effective_params.get('LOCAL_BASELINE', False)),
+                                                  local_baseline_cs_ms=float(effective_params.get('LOCAL_BASELINE_CS_MS', 200.0)),
+                                                  local_baseline_ss_ms=float(effective_params.get('LOCAL_BASELINE_SS_MS', 50.0)))
                     try:
-                        res['denoise_enabled'] = bool(self.params.get('DENOISE_ENABLED', False))
-                        res['denoise_apply_to_cs'] = bool(self.params.get('DENOISE_APPLY_TO_CS', False))
+                        res['denoise_enabled'] = bool(effective_params.get('DENOISE_ENABLED', False))
+                        res['denoise_apply_to_cs'] = bool(effective_params.get('DENOISE_APPLY_TO_CS', False))
                         res['denoise_meta'] = denoise_meta
                     except Exception:
                         pass
                     data['results'][i] = res
-                    data['spike_times_cs'][i] = (res['cs_peaks'] / fs) * 1000.0
-                    data['spike_times_ss'][i] = (res['ss_peaks'] / fs) * 1000.0
-                total_cells += n_cells
-                sessions_done += 1
+                    cs_peak_indices = _validated_peak_indices(res.get('cs_peaks', []), n_samples, 'CS')
+                    ss_peak_indices = _validated_peak_indices(res.get('ss_peaks', []), n_samples, 'SS')
+                    data['spike_times_cs'][i] = time_axis_ms[cs_peak_indices].copy()
+                    data['spike_times_ss'][i] = time_axis_ms[ss_peak_indices].copy()
+                    data['cs_detection_attempted'][i] = bool(res.get('cs_detection_attempted', True))
+                    data['ss_detection_attempted'][i] = bool(res.get('ss_detection_attempted', True))
+                    data['cs_detection_status'][i] = str(res.get('cs_detection_status', 'completed'))
+                    data['ss_detection_status'][i] = str(res.get('ss_detection_status', 'completed'))
                 # After finishing a session, save results to an npz file adjacent to source
                 try:
                     session_src = data.get('session_path', None)
@@ -2865,15 +2491,14 @@ class MainWindow(QtWidgets.QMainWindow):
                     if session_src and os.path.isfile(session_src):
                         base = os.path.splitext(os.path.basename(session_src))[0]
                     # Save all analyzed NPZ files into a single spike_detection/ folder
-                    master = getattr(self, 'master_folder', None) or os.getcwd()
-                    save_dir = os.path.join(master, 'spike_detection')
+                    save_dir = os.path.join(run_master_folder, 'spike_detection')
                     try:
                         os.makedirs(save_dir, exist_ok=True)
                     except Exception:
                         pass
                     npz_name = os.path.join(save_dir, base + '_analyzed.npz')
                     npy_name = os.path.join(save_dir, base + '_analyzed.npy')
-                    override_enabled = bool(self.params.get('DETECTION_OVERRIDE', False))
+                    override_enabled = bool(effective_params.get('DETECTION_OVERRIDE', False))
                     target_exists = bool(os.path.isfile(npz_name) or os.path.isfile(npy_name))
                     use_temp_file = (not override_enabled) and target_exists
                     if use_temp_file:
@@ -2891,8 +2516,16 @@ class MainWindow(QtWidgets.QMainWindow):
                         time_ms = np.array(data.get('time_ms', []))
                         raw_data = np.array(data.get('raw_data', []))
                         fs_save = float(data.get('fs', 1000.0))
-                        avg_frames_save = int(self.spin_avg_frames.value()) if hasattr(self, 'spin_avg_frames') else 0
-                        frame_mode_save = self._get_frame_processing_mode() if hasattr(self, '_get_frame_processing_mode') else 'Rolling average'
+                        source_time_unit = str(data.get('time_unit', 'milliseconds'))
+                        source_time_unit_source = str(data.get('time_unit_source', 'unknown'))
+                        time_provenance = data.get('time_provenance', {})
+                        if not isinstance(time_provenance, dict):
+                            time_provenance = {}
+                        trace_imputation = data.get('trace_imputation', {})
+                        if not isinstance(trace_imputation, dict):
+                            trace_imputation = {}
+                        avg_frames_save = run_avg_frames
+                        frame_mode_save = run_frame_mode
                         # Build cs_traces and ss_traces column-stacked if results exist
                         cs_traces = np.array([])
                         ss_traces = np.array([])
@@ -2920,7 +2553,11 @@ class MainWindow(QtWidgets.QMainWindow):
                                     raw_cell_i = np.asarray(raw_data[:, cell_i], dtype=float)
                                     raw_proc_i = apply_frame_processing(raw_cell_i, frames=avg_frames_save, mode=frame_mode_save)
                                     try:
-                                        base_i = self.compute_baseline(raw_proc_i, fs_save)
+                                        base_i = self.compute_baseline(
+                                            raw_proc_i,
+                                            fs_save,
+                                            baseline_params=run_baseline_params,
+                                        )
                                     except Exception:
                                         base_i = np.zeros_like(raw_proc_i)
                                     proc_cols.append(np.asarray(raw_proc_i, dtype=float))
@@ -2939,7 +2576,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                     if e0 <= s0:
                                         return np.nan
                                     local = raw_proc_arr[s0:e0]
-                                    if bool(self.params.get('NEGATIVE_GOING', True)):
+                                    if bool(effective_params.get('NEGATIVE_GOING', True)):
                                         pk = int(s0 + np.nanargmin(local))
                                     else:
                                         pk = int(s0 + np.nanargmax(local))
@@ -2947,7 +2584,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                     if (not np.isfinite(f0)) or abs(f0) <= 1e-12:
                                         return np.nan
                                     dff = 100.0 * (float(raw_proc_arr[pk]) - f0) / abs(f0)
-                                    return float(-dff if bool(self.params.get('NEGATIVE_GOING', True)) else dff)
+                                    return float(-dff if bool(effective_params.get('NEGATIVE_GOING', True)) else dff)
 
                                 def _event_waveforms_minus_dff(raw_proc_arr, baseline_arr, peaks, spike_type):
                                     out = []
@@ -2961,7 +2598,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                             continue
                                         denom = np.where(np.abs(baseline_arr[s0:e0]) > 1e-12, np.abs(baseline_arr[s0:e0]), np.nan)
                                         w = 100.0 * (raw_proc_arr[s0:e0] - baseline_arr[s0:e0]) / denom
-                                        if bool(self.params.get('NEGATIVE_GOING', True)):
+                                        if bool(effective_params.get('NEGATIVE_GOING', True)):
                                             w = -w
                                         out.append(np.asarray(w, dtype=float))
                                     return np.array(out, dtype=object)
@@ -2977,19 +2614,26 @@ class MainWindow(QtWidgets.QMainWindow):
                                         event_waveforms_minus_dff_percent_cs.append(np.array([], dtype=object))
                                         event_waveforms_minus_dff_percent_ss.append(np.array([], dtype=object))
                                         continue
-                                    trace_stats = self._get_waveform_source_trace_for_stats(data, cell_i)
+                                    trace_stats = self._get_waveform_source_trace_for_stats(
+                                        data,
+                                        cell_i,
+                                        params_override=effective_params,
+                                        baseline_params_override=run_baseline_params,
+                                        avg_frames_override=run_avg_frames,
+                                        frame_mode_override=run_frame_mode,
+                                    )
                                     if trace_stats is None:
                                         trace_stats = np.asarray(r.get('detrended', np.zeros(n_samples)), dtype=float)
+                                    trace_stats = np.asarray(trace_stats, dtype=float).ravel()
+                                    if trace_stats.size != n_samples:
+                                        raise ValueError(
+                                            f'Statistics trace for cell {cell_i} has {trace_stats.size} samples; '
+                                            f'expected {n_samples}.'
+                                        )
                                     cs_peaks_i = np.asarray(r.get('cs_peaks', []), dtype=int)
                                     ss_peaks_i = np.asarray(r.get('ss_peaks', []), dtype=int)
-                                    try:
-                                        cs_snr_i = np.asarray(compute_event_snrs(r, 'CS', fs_save, window_ms=_stats_window_ms('CS'), max_per_cell=None, trace_override=trace_stats), dtype=float)
-                                    except Exception:
-                                        cs_snr_i = np.array([], dtype=float)
-                                    try:
-                                        ss_snr_i = np.asarray(compute_event_snrs(r, 'SS', fs_save, window_ms=_stats_window_ms('SS'), max_per_cell=None, trace_override=trace_stats), dtype=float)
-                                    except Exception:
-                                        ss_snr_i = np.array([], dtype=float)
+                                    cs_snr_i = np.asarray(compute_event_snrs(r, 'CS', fs_save, window_ms=_stats_window_ms('CS'), max_per_cell=None, trace_override=trace_stats), dtype=float)
+                                    ss_snr_i = np.asarray(compute_event_snrs(r, 'SS', fs_save, window_ms=_stats_window_ms('SS'), max_per_cell=None, trace_override=trace_stats), dtype=float)
                                     cs_fwhm_i = np.asarray([
                                         _event_fwhm_from_trace(np.asarray(r.get('cs_trace', trace_stats), dtype=float), pp, fs_save, _stats_window_ms('CS'))
                                         for pp in cs_peaks_i
@@ -3012,20 +2656,23 @@ class MainWindow(QtWidgets.QMainWindow):
                                 cs_traces = np.array([])
                                 ss_traces = np.array([])
                                 raw_sigmas = np.array([])
-                        except Exception:
-                            cs_traces = np.array([])
-                            ss_traces = np.array([])
-                            raw_sigmas = np.array([])
+                        except Exception as exc:
+                            raise RuntimeError(f'Failed to build detection export for {sname}: {exc}') from exc
 
                         analysis_settings = {
                             'app_version': APP_VERSION,
                             'detection_method': detection_method,
                             'two_step': bool(two_step),
-                            'baseline_params': dict(self.baseline_params),
+                            'baseline_params': dict(run_baseline_params),
                             'frame_processing_mode': frame_mode_save,
                             'avg_frames': int(avg_frames_save),
-                            'negative_going': bool(self.params.get('NEGATIVE_GOING', True)),
-                            'params': dict(self.params),
+                            'negative_going': bool(effective_params.get('NEGATIVE_GOING', True)),
+                            'source_time_unit': source_time_unit,
+                            'source_time_unit_source': source_time_unit_source,
+                            'time_provenance': dict(time_provenance),
+                            'trace_imputation': dict(trace_imputation),
+                            'params': dict(effective_params),
+                            'template_provenance': copy.deepcopy(run_template_provenance),
                             'stats_windows_ms': {'CS': _stats_window_ms('CS'), 'SS': _stats_window_ms('SS')},
                             'event_metric_units': {
                                 'event_minus_dff_percent': '-dF/F (%) for negative-going traces',
@@ -3034,7 +2681,7 @@ class MainWindow(QtWidgets.QMainWindow):
                             },
                         }
 
-                        np.savez_compressed(save_target,
+                        npz_payload = dict(
                                             time_ms=time_ms,
                                             raw_data=raw_data,
                                             processed_raw_data=processed_raw_data,
@@ -3043,8 +2690,23 @@ class MainWindow(QtWidgets.QMainWindow):
                                             ss_traces=ss_traces,
                                             spike_times_cs=np.array(data.get('spike_times_cs', []), dtype=object),
                                             spike_times_ss=np.array(data.get('spike_times_ss', []), dtype=object),
+                                            cs_detection_attempted=np.asarray(data.get('cs_detection_attempted', []), dtype=bool),
+                                            ss_detection_attempted=np.asarray(data.get('ss_detection_attempted', []), dtype=bool),
+                                            cs_detection_status=np.asarray(data.get('cs_detection_status', []), dtype=str),
+                                            ss_detection_status=np.asarray(data.get('ss_detection_status', []), dtype=str),
                                             cell_names=np.array(data.get('cell_names', [])),
                                             fs=fs_save,
+                                            source_time_unit=np.asarray(source_time_unit),
+                                            source_time_unit_source=np.asarray(source_time_unit_source),
+                                            time_provenance_json=json.dumps(time_provenance),
+                                            trace_imputation_json=json.dumps(trace_imputation),
+                                            template_cs_bank=_template_bank_object_array(run_template_store.get('cs_templates', [])),
+                                            template_ss_bank=_template_bank_object_array(run_template_store.get('ss_templates', [])),
+                                            template_cs_fs=np.asarray(run_template_store.get('fs_cs', []), dtype=float),
+                                            template_ss_fs=np.asarray(run_template_store.get('fs_ss', []), dtype=float),
+                                            template_cs_sources=np.asarray([os.path.basename(str(value)) for value in run_template_store.get('cs_sources', [])], dtype=str),
+                                            template_ss_sources=np.asarray([os.path.basename(str(value)) for value in run_template_store.get('ss_sources', [])], dtype=str),
+                                            template_provenance_json=json.dumps(run_template_provenance),
                                             raw_sigmas=raw_sigmas,
                                             event_snr_cs=np.array(event_snr_cs, dtype=object),
                                             event_snr_ss=np.array(event_snr_ss, dtype=object),
@@ -3055,19 +2717,61 @@ class MainWindow(QtWidgets.QMainWindow):
                                             event_waveforms_minus_dff_percent_cs=np.array(event_waveforms_minus_dff_percent_cs, dtype=object),
                                             event_waveforms_minus_dff_percent_ss=np.array(event_waveforms_minus_dff_percent_ss, dtype=object),
                                             analysis_settings_json=json.dumps(analysis_settings),
-                                            baseline_params_json=json.dumps(dict(self.baseline_params)),
-                                            detection_params_json=json.dumps(dict(self.params)))
+                                            baseline_params_json=json.dumps(dict(run_baseline_params)),
+                                            detection_params_json=json.dumps(effective_params))
                         settings_target = os.path.splitext(save_target)[0] + '_settings.json'
                         settings_snapshot = self._current_settings_snapshot()
+                        settings_snapshot['params'] = dict(effective_params)
+                        settings_snapshot['baseline_params'] = dict(run_baseline_params)
+                        settings_snapshot['run_mode'] = {
+                            'detection_method': detection_method,
+                            'two_step': bool(two_step),
+                        }
+                        if isinstance(settings_snapshot.get('ui'), dict):
+                            settings_snapshot['ui']['avg_frames'] = int(run_avg_frames)
+                            settings_snapshot['ui']['baseline_method'] = str(
+                                run_baseline_params.get('method', 'Median')
+                            )
+                            settings_snapshot['ui']['baseline_window_ms'] = float(
+                                run_baseline_params.get('window_ms', 30.0)
+                            )
+                            settings_snapshot['ui']['baseline_percentile'] = float(
+                                run_baseline_params.get('percentile', 20.0)
+                            )
+                            settings_snapshot['ui']['detection_tab_index'] = (
+                                1 if detection_method == 'Template Matching' else 0
+                            )
                         settings_snapshot.update({
                             'settings_kind': 'spike_detection_sidecar',
                             'results_file': os.path.basename(save_target),
                             'analysis_settings': analysis_settings,
+                            'template_provenance': copy.deepcopy(run_template_provenance),
                         })
-                        with open(settings_target, 'w', encoding='utf-8') as f:
-                            json.dump(settings_snapshot, f, indent=2)
+                        _write_atomic_npz_and_json(
+                            save_target,
+                            settings_target,
+                            npz_payload,
+                            settings_snapshot,
+                        )
                         data['results_file'] = save_target
                         data['settings_file'] = settings_target
+                        data['processed_raw_data'] = np.asarray(processed_raw_data, dtype=float).copy()
+                        data['baseline_traces'] = np.asarray(baseline_traces, dtype=float).copy()
+                        data['analysis_settings'] = copy.deepcopy(analysis_settings)
+                        data['detection_run_context'] = {
+                            'params': copy.deepcopy(dict(effective_params)),
+                            'baseline_params': copy.deepcopy(dict(run_baseline_params)),
+                            'avg_frames': int(run_avg_frames),
+                            'frame_processing_mode': str(run_frame_mode),
+                            'detection_method': str(detection_method),
+                            'two_step': bool(two_step),
+                            'template_provenance': copy.deepcopy(run_template_provenance),
+                        }
+                        data['detection_run_ok'] = True
+                        data['detection_run_error'] = None
+                        self._last_detection_completed_sessions.append(sname)
+                        total_cells += n_cells
+                        sessions_done += 1
                         if use_temp_file:
                             n_saved_temp += 1
                         else:
@@ -3080,17 +2784,24 @@ class MainWindow(QtWidgets.QMainWindow):
                         except Exception:
                             pass
                     except Exception as e:
-                        print(f"Failed to save detection results for {sname}: {e}")
-                except Exception:
-                    pass
+                        raise RuntimeError(
+                            f'Failed to save detection results for {sname}: {e}'
+                        ) from e
+                except Exception as e:
+                    raise RuntimeError(
+                        f'Failed to prepare detection results for {sname}: {e}'
+                    ) from e
             except Exception as e:
-                # continue on error with other sessions
-                print(f"Detection failed for session {sname}: {e}")
+                _invalidate_detection_session(data, e)
+                session_failures.append((sname, str(e)))
                 continue
         # After all sessions processed: compute overall averaged statistics across sessions/cells
         try:
-            for sname, data in self.loaded_sessions.items():
+            for sname in self._last_detection_completed_sessions:
                 try:
+                    data = run_loaded_sessions.get(sname, {})
+                    if data.get('detection_run_ok', False) is not True:
+                        continue
                     res_list = data.get('results', [])
                     if not res_list:
                         continue
@@ -3100,11 +2811,23 @@ class MainWindow(QtWidgets.QMainWindow):
                     for cell_idx, res in enumerate(res_list):
                         if res is None:
                             continue
-                        trace_for_stats = self._get_waveform_source_trace_for_stats(data, cell_idx)
+                        for spike_type in ('CS', 'SS'):
+                            if _result_channel_attempted(res, spike_type):
+                                global_channel_attempted[spike_type] += 1
+                        trace_for_stats = self._get_waveform_source_trace_for_stats(
+                            data,
+                            cell_idx,
+                            params_override=effective_params,
+                            baseline_params_override=run_baseline_params,
+                            avg_frames_override=run_avg_frames,
+                            frame_mode_override=run_frame_mode,
+                        )
                         try:
                             if duration_s and duration_s > 0:
-                                global_cs_rates.append(len(res.get('cs_peaks', [])) / duration_s)
-                                global_ss_rates.append(len(res.get('ss_peaks', [])) / duration_s)
+                                if _result_channel_attempted(res, 'CS'):
+                                    global_cs_rates.append(len(res.get('cs_peaks', [])) / duration_s)
+                                if _result_channel_attempted(res, 'SS'):
+                                    global_ss_rates.append(len(res.get('ss_peaks', [])) / duration_s)
                         except Exception:
                             pass
                         # CS events
@@ -3175,43 +2898,74 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 if hasattr(self, 'text_stats') and self.text_stats is not None:
                     summary = []
-                    summary.append(f'Detection finished: {sessions_done} sessions, {total_cells} cells')
-                    if bool(self.params.get('DETECTION_OVERRIDE', False)):
+                    completion_label = 'Detection finished' if not session_failures else 'Detection finished with failures'
+                    summary.append(f'{completion_label}: {sessions_done} sessions, {total_cells} cells')
+                    if bool(effective_params.get('DETECTION_OVERRIDE', False)):
                         summary.append('Save mode: override ON (existing analyzed files may be overwritten)')
                     else:
                         summary.append('Save mode: override OFF (existing analyzed files are preserved)')
                     summary.append(f'Saved files: {n_saved_main} main, {n_saved_temp} temporary')
+                    if session_failures:
+                        summary.append(f'Failed sessions: {len(session_failures)}')
+                        for failed_name, failed_reason in session_failures[:10]:
+                            summary.append(f'  {failed_name}: {failed_reason}')
+                        if len(session_failures) > 10:
+                            summary.append(f'  ... and {len(session_failures) - 10} more')
                     summary.append(f"Method: {detection_method}")
                     if detection_method == 'Template Matching':
                         summary.append(
-                            f"Template mode: {self.params.get('TEMPLATE_MATCH_METHOD', 'LLR Probability Vector')} | "
-                            f"CS templates: {len(self.template_store.get('cs_templates', []))}, "
-                            f"SS templates: {len(self.template_store.get('ss_templates', []))}"
+                            f"Template mode: {effective_params.get('TEMPLATE_MATCH_METHOD', 'LLR Probability Vector')} | "
+                            f"CS templates: {len(run_template_store.get('cs_templates', []))}, "
+                            f"SS templates: {len(run_template_store.get('ss_templates', []))}"
                         )
-                        summary.append(f"Parallel matching: {'ON' if bool(self.params.get('TEMPLATE_PARALLEL', False)) else 'OFF'}")
+                        summary.append(f"Parallel matching: {'ON' if bool(effective_params.get('TEMPLATE_PARALLEL', False)) else 'OFF'}")
                         summary.append(f"Two-step detection: {'ON' if bool(two_step) else 'OFF'}")
                         summary.append(
-                            f"Template thresholds (Sigma x MAD): CS sigma={self.params.get('TEMPLATE_CS_SIGMA', 6.0):.2f}, "
-                            f"SS sigma={self.params.get('TEMPLATE_SS_SIGMA', 4.0):.2f}"
+                            f"Template thresholds (Sigma x MAD): CS sigma={effective_params.get('TEMPLATE_CS_SIGMA', 6.0):.2f}, "
+                            f"SS sigma={effective_params.get('TEMPLATE_SS_SIGMA', 4.0):.2f}"
                         )
                     else:
                         summary.append(
-                            f"Simple threshold criteria: SS height >= {self.params.get('SS_THRESHOLD_SIGMA', 2.5):.2f}xMAD, "
-                            f"CS FWHM > {self.params.get('CS_MIN_FWHM_MS', 4.0):.2f} ms, "
-                            f"SS min distance = {self.params.get('SS_MIN_DIST_MS', 4.0):.2f} ms, "
-                            f"SS blank after CS = {self.params.get('SS_BLANK_MS', 18.0):.2f} ms, "
-                            f"initial blank = {self.params.get('INITIAL_BLANK_MS', 150.0):.2f} ms"
+                            f"Simple threshold criteria: SS height >= {effective_params.get('SS_THRESHOLD_SIGMA', 2.5):.2f}xMAD, "
+                            f"CS FWHM > {effective_params.get('CS_MIN_FWHM_MS', 4.0):.2f} ms, "
+                            f"SS min distance = {effective_params.get('SS_MIN_DIST_MS', 4.0):.2f} ms, "
+                            f"SS blank centered on CS = {effective_params.get('SS_BLANK_MS', 18.0):.2f} ms, "
+                            f"initial blank = {effective_params.get('INITIAL_BLANK_MS', 150.0):.2f} ms"
                         )
-                    summary.append('Overall CS:')
-                    summary.append(f'  Rate: {cs_r_mean:.2f}±{cs_r_std:.2f} Hz (cells: {cs_r_n}) | SNR: {cs_snr_mean:.2f}±{cs_snr_std:.2f} (events: {cs_snr_n}) | FWHM: {cs_fwhm_mean:.2f}±{cs_fwhm_std:.2f} ms (events: {cs_fwhm_n})')
-                    summary.append('Overall SS:')
-                    summary.append(f'  Rate: {ss_r_mean:.2f}±{ss_r_std:.2f} Hz (cells: {ss_r_n}) | SNR: {ss_snr_mean:.2f}±{ss_snr_std:.2f} (events: {ss_snr_n}) | FWHM: {ss_fwhm_mean:.2f}±{ss_fwhm_std:.2f} ms (events: {ss_fwhm_n})')
+                    if global_channel_attempted['CS'] == 0:
+                        if detection_method == 'Template Matching' and not run_template_store.get('cs_templates', []):
+                            summary.append('Overall CS: Not run (template missing)')
+                        else:
+                            summary.append('Overall CS: No completed cell results')
+                    else:
+                        summary.append('Overall CS:')
+                        summary.append(f'  Rate: {cs_r_mean:.2f}±{cs_r_std:.2f} Hz (cells: {cs_r_n}) | SNR: {cs_snr_mean:.2f}±{cs_snr_std:.2f} (events: {cs_snr_n}) | FWHM: {cs_fwhm_mean:.2f}±{cs_fwhm_std:.2f} ms (events: {cs_fwhm_n})')
+                    if global_channel_attempted['SS'] == 0:
+                        if detection_method == 'Template Matching' and not run_template_store.get('ss_templates', []):
+                            summary.append('Overall SS: Not run (template missing)')
+                        else:
+                            summary.append('Overall SS: No completed cell results')
+                    else:
+                        summary.append('Overall SS:')
+                        summary.append(f'  Rate: {ss_r_mean:.2f}±{ss_r_std:.2f} Hz (cells: {ss_r_n}) | SNR: {ss_snr_mean:.2f}±{ss_snr_std:.2f} (events: {ss_snr_n}) | FWHM: {ss_fwhm_mean:.2f}±{ss_fwhm_std:.2f} ms (events: {ss_fwhm_n})')
                     self.text_stats.setPlainText('\n'.join(summary))
                     self._scroll_info_to_bottom()
             except Exception:
                 pass
         except Exception:
             pass
+
+        if session_failures:
+            details = '\n'.join(
+                f'{name}: {reason}' for name, reason in session_failures[:10]
+            )
+            if len(session_failures) > 10:
+                details += f'\n... and {len(session_failures) - 10} more'
+            QMessageBox.warning(
+                self,
+                'Detection completed with failures',
+                'Some sessions were not saved successfully:\n\n' + details,
+            )
 
         return sessions_done, total_cells
 
@@ -3222,26 +2976,31 @@ class MainWindow(QtWidgets.QMainWindow):
             data = self.loaded_sessions[self.selected_session]
         elif self.data is not None:
             data = self.data
-        if data is None or 'results' not in data:
-            QMessageBox.warning(self, 'No detection', 'Run detection first (Spike Detection).')
-            return
-        # Ensure results contain at least one non-empty entry for plotting
-        try:
-            results = data.get('results', [])
-            if not any([r is not None for r in results]):
-                QMessageBox.warning(self, 'No detection', 'Run detection first (Spike Detection). No valid results found.')
-                return
-        except Exception:
-            QMessageBox.warning(self, 'No detection', 'Run detection first (Spike Detection).')
+        if not _session_has_complete_detection_results(data):
+            reason = data.get('detection_run_error') if isinstance(data, dict) else None
+            message = 'Run detection first (Spike Detection). No complete results are available.'
+            if reason:
+                message += f'\n\nLast run failed: {reason}'
+            QMessageBox.warning(self, 'No detection', message)
             return
         dlg = DetectionViewerDialog(data, parent=self)
         dlg.exec()
 
     def open_stats_viewer(self):
-        if self.data is None or 'results' not in self.data:
-            QMessageBox.warning(self, 'No detection', 'Run detection first (Run Detection (all cells)).')
+        complete_sessions = [
+            data
+            for data in self.loaded_sessions.values()
+            if _session_has_complete_detection_results(data)
+        ]
+        if not complete_sessions:
+            QMessageBox.warning(
+                self,
+                'No detection',
+                'Run detection first. No complete session results are available for statistics.',
+            )
             return
-        dlg = StatsViewerDialog(self.data, parent=self)
+        viewer_data = self.data if _session_has_complete_detection_results(self.data) else complete_sessions[0]
+        dlg = StatsViewerDialog(viewer_data, parent=self)
         dlg.exec()
 
     def open_template_viewer(self):
@@ -3249,6 +3008,13 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.exec()
 
     def reset_app(self):
+        if getattr(self, '_detection_running', False):
+            QMessageBox.warning(
+                self,
+                'Detection in progress',
+                'Wait for the current detection run to finish before resetting the app.',
+            )
+            return
         try:
             buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             reply = QMessageBox.question(self, 'Reset App', 'Reset application state and clear loaded sessions?', buttons)
@@ -3271,6 +3037,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.data = None
             self.selected_session = None
             self.selected_cell = 0
+            self._last_session_load_failures = []
             # reset params to defaults
             self.params = {
                 'NEGATIVE_GOING': True,
@@ -3342,28 +3109,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.spin_baseline_percentile.setValue(self.baseline_params['percentile'])
             # reset detection UI controls
             try:
-                self.spin_cs_low.setValue(self.params['CS_LOW_CUT_HZ'])
-                self.spin_cs_high.setValue(self.params['CS_HIGH_CUT_HZ'])
-                self.spin_cs_thresh.setValue(self.params['CS_THRESHOLD_SIGMA'])
-                # CS min dist moved to Advanced Settings — keep parent.params in sync
-                # ensure main UI does not refer to removed widget
-                self.spin_ss_low.setValue(self.params['SS_LOW_CUT_HZ'])
-                self.spin_ss_high.setValue(self.params['SS_HIGH_CUT_HZ'])
-                self.spin_ss_thresh.setValue(self.params['SS_THRESHOLD_SIGMA'])
-                self.spin_ss_mind.setValue(self.params['SS_MIN_DIST_MS'])
-                self.spin_ss_blank.setValue(self.params['SS_BLANK_MS'])
-                self.combo_frame_processing.setCurrentText(self.params['FRAME_PROCESSING_MODE'])
-                self.combo_template_method.setCurrentText(self.params['TEMPLATE_MATCH_METHOD'])
-                if hasattr(self, 'chk_template_parallel') and self.chk_template_parallel is not None:
-                    self.chk_template_parallel.setChecked(bool(self.params.get('TEMPLATE_PARALLEL', False)))
-                self.spin_template_cs_sigma.setValue(self.params['TEMPLATE_CS_SIGMA'])
-                self.spin_template_ss_sigma.setValue(self.params['TEMPLATE_SS_SIGMA'])
-                if hasattr(self, 'chk_local_baseline') and self.chk_local_baseline is not None:
-                    self.chk_local_baseline.setChecked(False)
-                if hasattr(self, 'spin_local_ss_ms') and self.spin_local_ss_ms is not None:
-                    self.spin_local_ss_ms.setValue(50.0)
-                if hasattr(self, 'spin_local_cs_ms') and self.spin_local_cs_ms is not None:
-                    self.spin_local_cs_ms.setValue(200.0)
+                self._apply_detection_params_to_controls()
+                self._sync_detection_controls_to_params()
+                self.on_denoise_toggle()
             except Exception:
                 pass
             try:
@@ -3396,6 +3144,7 @@ class MainWindow(QtWidgets.QMainWindow):
         names = []
         preloaded = {}
         skipped_invalid = 0
+        invalid_sessions = []
         # Top-level files only: do not traverse subfolders for session discovery.
         try:
             default_fs = float(self.params.get('FS', 1000.0))
@@ -3411,15 +3160,21 @@ class MainWindow(QtWidgets.QMainWindow):
                         t = np.asarray(data.get('time_ms', []), dtype=float)
                         cell_names = list(data.get('cell_names', []))
                         if raw.ndim != 2 or raw.shape[0] < 2 or raw.shape[1] < 1 or t.size < 2 or len(cell_names) < 1:
-                            skipped_invalid += 1
-                            continue
+                            raise ValueError(
+                                'session must contain at least two samples and one named cell trace'
+                            )
                         candidates.append(fp)
                         names.append(name)
                         preloaded[name] = data
-                    except Exception:
+                    except Exception as exc:
                         skipped_invalid += 1
-        except Exception:
-            pass
+                        invalid_sessions.append((name, str(exc)))
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                'Folder scan error',
+                f'Failed while scanning {self.master_folder}: {exc}',
+            )
         self.sessions = candidates
         self.session_names = names
         # populate compact combo box
@@ -3427,12 +3182,24 @@ class MainWindow(QtWidgets.QMainWindow):
         for n in self.session_names:
             self.list_sessions.addItem(n)
         self.loaded_sessions = preloaded
+        self._last_session_load_failures = list(invalid_sessions)
         try:
             self.statusBar().showMessage(
                 f'Master folder: {self.master_folder} | sessions: {len(candidates)}, skipped invalid: {skipped_invalid}'
             )
         except Exception:
             pass
+        if invalid_sessions:
+            details = '\n'.join(
+                f'{name}: {reason}' for name, reason in invalid_sessions[:10]
+            )
+            if len(invalid_sessions) > 10:
+                details += f'\n... and {len(invalid_sessions) - 10} more'
+            QMessageBox.warning(
+                self,
+                'Skipped invalid session files',
+                f'{len(invalid_sessions)} file(s) were not loaded:\n\n{details}',
+            )
         if self.sessions:
             # set current index and explicitly call handler to load session
             self.list_sessions.setCurrentIndex(0)
@@ -3545,6 +3312,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_plot()
 
     def update_plot(self):
+        _clear_preview_error_status(self)
         self.canvas.figure.clf()
         ax = self.canvas.figure.add_subplot(111)
         # ensure top and right spines are hidden even when no data is plotted
@@ -3601,9 +3369,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 corrected_src = np.asarray(raw_proc - baseline, dtype=float)
                 cache_key = (self.selected_session, int(idx), 'main_plot')
                 vis_source, denoise_meta = self._apply_denoise_trace(corrected_src, fs, cache_key=cache_key)
-            except Exception:
-                denoise_meta = {'ok': False, 'error': 'preview_denoise_failed'}
-                vis_source = np.asarray(vis_source, dtype=float)
+                if not isinstance(denoise_meta, dict) or not bool(denoise_meta.get('ok', False)):
+                    reason = denoise_meta.get('error', 'unknown denoising error') if isinstance(denoise_meta, dict) else 'missing denoising status'
+                    raise RuntimeError(str(reason))
+            except Exception as exc:
+                message = f'Denoising preview unavailable: {exc}'
+                ax.text(0.5, 0.5, message, ha='center', va='center', color='#B00020', wrap=True)
+                ax.set_title(f"{data['cell_names'][idx]} Raw Trace", fontweight='bold')
+                ax.set_xlabel('Time (ms)')
+                ax.set_ylabel('Signal')
+                _show_preview_error_status(self, message)
+                self.canvas.draw()
+                return
 
         # If any of the visualization checkboxes are active, force black plotting
         # and suppress figure legend for clarity per user request.
@@ -3632,10 +3409,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 vis_for_ylim = cs_vis
                 plot_color = color_main if color_main is not None else self.colors.get('baseline', '#FFC20A')
                 ax.plot(t[mask], cs_vis[mask], color=plot_color, lw=_get_linewidth(1.2), label='CS filter')
-            except Exception:
+            except Exception as exc:
                 vis_for_ylim = vis_source
-                plot_color = color_main if color_main is not None else self.colors.get('raw', '#333333')
-                ax.plot(t[mask], vis_source[mask], color=plot_color, lw=_get_linewidth(1), label='Raw')
+                message = f'CS filter unavailable: {exc}'
+                ax.text(0.02, 0.95, message, transform=ax.transAxes, va='top', color='#B00020')
+                _show_preview_error_status(self, message)
 
         # If SS filter visualization is requested
         elif getattr(self, 'chk_show_ss', None) and self.chk_show_ss.isChecked():
@@ -3644,10 +3422,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 vis_for_ylim = ss_vis
                 plot_color = color_main if color_main is not None else '#2ca02c'
                 ax.plot(t[mask], ss_vis[mask], color=plot_color, lw=_get_linewidth(1.2), label='SS filter')
-            except Exception:
+            except Exception as exc:
                 vis_for_ylim = vis_source
-                plot_color = color_main if color_main is not None else self.colors.get('raw', '#333333')
-                ax.plot(t[mask], vis_source[mask], color=plot_color, lw=_get_linewidth(1), label='Raw')
+                message = f'SS filter unavailable: {exc}'
+                ax.text(0.02, 0.95, message, transform=ax.transAxes, va='top', color='#B00020')
+                _show_preview_error_status(self, message)
 
         else:
             # Default: plot raw or baseline-corrected depending on checkbox
@@ -3726,9 +3505,10 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             self.canvas.draw()
         self.update_info_text()
-    def compute_baseline(self, trace, fs):
-        method = self.baseline_params['method']
-        window_ms = self.baseline_params['window_ms']
+    def compute_baseline(self, trace, fs, baseline_params=None):
+        settings = self.baseline_params if baseline_params is None else baseline_params
+        method = settings['method']
+        window_ms = settings['window_ms']
         window_samples = int(window_ms * fs / 1000.0)
         # safety caps to avoid extreme window sizes that kill performance
         max_samples_cap = max(5, min(len(trace)//2, 5000))
@@ -3737,7 +3517,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if window_samples > max_samples_cap:
             window_samples = max_samples_cap
         if method == 'Percentile':
-            percentile = self.baseline_params['percentile']
+            percentile = settings['percentile']
             baseline = percentile_filter(trace, percentile, size=window_samples)
         elif method == 'Median':
             from scipy.ndimage import median_filter
@@ -3882,8 +3662,8 @@ class SliderViewerDialog(QtWidgets.QDialog):
         self.update_plot()
 
     def update_plot(self):
-        t = self.data['time_ms']
         raw = self.data['raw_data'][:, self.cell_idx]
+        t = _validated_time_axis_ms(self.data['time_ms'], len(raw))
         fs = float(self.data['fs'])
         center_pct = self.slider_time.value() / 1000.0
         n = len(t)
@@ -3901,6 +3681,7 @@ class SliderViewerDialog(QtWidgets.QDialog):
 
         self.fig.suptitle(f"Cell: {self.data['cell_names'][self.cell_idx]}")
         parent = self.parent()
+        _clear_preview_error_status(parent)
         colors = parent.colors if parent is not None else {'raw':'#333333','drift':'#FFC20A','cs':'#009E73','ss':'#D55E00','cs_th':'#56B4E9','ss_th':'#CC79A7'}
         params = parent.params if parent is not None else {}
         self.ax_raw.clear(); self.ax_cs.clear(); self.ax_ss.clear()
@@ -3917,33 +3698,63 @@ class SliderViewerDialog(QtWidgets.QDialog):
         if parent is not None and hasattr(parent, '_apply_denoise_trace') and bool(params.get('DENOISE_ENABLED', False)):
             try:
                 cache_key = ('detection_preview', id(self.data), int(self.cell_idx))
-                denoised_gui, _ = parent._apply_denoise_trace(detrended_gui, fs, cache_key=cache_key)
+                denoised_gui, denoise_meta = parent._apply_denoise_trace(detrended_gui, fs, cache_key=cache_key)
+                if not isinstance(denoise_meta, dict) or not bool(denoise_meta.get('ok', False)):
+                    reason = denoise_meta.get('error', 'unknown denoising error') if isinstance(denoise_meta, dict) else 'missing denoising status'
+                    raise RuntimeError(str(reason))
                 detrended_for_ss = denoised_gui
                 if bool(params.get('DENOISE_APPLY_TO_CS', False)):
                     detrended_for_cs = denoised_gui
-            except Exception:
-                pass
+            except Exception as exc:
+                message = f'Denoising preview unavailable: {exc}'
+                self.ax_raw.text(0.5, 0.5, message, ha='center', va='center', color='#B00020', wrap=True)
+                _show_preview_error_status(parent, message)
+                self.canvas.draw()
+                return
         pre_detr_viz = detrended_gui * (-1.0 if params.get('NEGATIVE_GOING', True) else 1.0)
         pre_detr_cs = detrended_for_cs * (-1.0 if params.get('NEGATIVE_GOING', True) else 1.0)
         pre_detr_ss = detrended_for_ss * (-1.0 if params.get('NEGATIVE_GOING', True) else 1.0)
-        det = process_cell_simple(raw_viz, fs,
-                  negative_going=params.get('NEGATIVE_GOING', True),
-                  cs_low_cut=params.get('CS_LOW_CUT_HZ', 0.0),
-                  cs_high_cut=params.get('CS_HIGH_CUT_HZ', 150.0),
-                  cs_thresh_sigma=params.get('CS_THRESHOLD_SIGMA', 6.0),
-                  cs_min_dist_ms=params.get('CS_MIN_DIST_MS', 25.0),
-                  cs_min_fwhm_ms=params.get('CS_MIN_FWHM_MS', 4.0),
-                  ss_low_cut=params.get('SS_LOW_CUT_HZ', 0.0),
-                  ss_high_cut=params.get('SS_HIGH_CUT_HZ', 0.0),
-                  ss_thresh_sigma=params.get('SS_THRESHOLD_SIGMA', 2.5),
-                  ss_min_dist_ms=params.get('SS_MIN_DIST_MS', 4.0),
-                  ss_blank_ms=params.get('SS_BLANK_MS', 18.0),
-                  use_preprocessed=True, pre_detrended=pre_detr_viz,
-                  pre_detrended_cs=pre_detr_cs, pre_detrended_ss=pre_detr_ss,
-                  pre_baseline=baseline_gui,
-                  local_baseline=bool(params.get('LOCAL_BASELINE', False)),
-                  local_baseline_cs_ms=float(params.get('LOCAL_BASELINE_CS_MS', 200.0)),
-                  local_baseline_ss_ms=float(params.get('LOCAL_BASELINE_SS_MS', 50.0)))
+        try:
+            det = process_cell_simple(
+                raw_viz,
+                fs,
+                negative_going=params.get('NEGATIVE_GOING', True),
+                cs_low_cut=params.get('CS_LOW_CUT_HZ', 0.0),
+                cs_high_cut=params.get('CS_HIGH_CUT_HZ', 150.0),
+                cs_thresh_sigma=params.get('CS_THRESHOLD_SIGMA', 6.0),
+                cs_min_dist_ms=params.get('CS_MIN_DIST_MS', 25.0),
+                cs_min_fwhm_ms=params.get('CS_MIN_FWHM_MS', 4.0),
+                ss_low_cut=params.get('SS_LOW_CUT_HZ', 0.0),
+                ss_high_cut=params.get('SS_HIGH_CUT_HZ', 0.0),
+                ss_thresh_sigma=params.get('SS_THRESHOLD_SIGMA', 2.5),
+                ss_min_dist_ms=params.get('SS_MIN_DIST_MS', 4.0),
+                ss_blank_ms=params.get('SS_BLANK_MS', 18.0),
+                initial_blank_ms=params.get('INITIAL_BLANK_MS', 150.0),
+                cs_order=int(params.get('CS_FILTER_ORDER', 4)),
+                ss_order=int(params.get('SS_FILTER_ORDER', 4)),
+                use_preprocessed=True,
+                pre_detrended=pre_detr_viz,
+                pre_detrended_cs=pre_detr_cs,
+                pre_detrended_ss=pre_detr_ss,
+                pre_baseline=baseline_gui,
+                local_baseline=bool(params.get('LOCAL_BASELINE', False)),
+                local_baseline_cs_ms=float(params.get('LOCAL_BASELINE_CS_MS', 200.0)),
+                local_baseline_ss_ms=float(params.get('LOCAL_BASELINE_SS_MS', 50.0)),
+            )
+        except Exception as exc:
+            message = f'Detection preview unavailable: {exc}'
+            self.ax_raw.text(
+                0.5,
+                0.5,
+                message,
+                ha='center',
+                va='center',
+                color='#B00020',
+                wrap=True,
+            )
+            _show_preview_error_status(parent, message)
+            self.canvas.draw()
+            return
 
         # baseline_display should be the baseline estimated for the raw (after averaging).
         # Use the GUI baseline (computed above) or the one returned by detection if present.
@@ -3970,8 +3781,10 @@ class SliderViewerDialog(QtWidgets.QDialog):
             self.ax_ss.axhline(params.get('SS_THRESHOLD_SIGMA', 2.5) * det['sigma_ss'], color=colors.get('ss_thresh', '#CC79A7'), ls='--')
 
         # overlay spikes
-        cs_times = (det['cs_peaks'] / fs) * 1000.0
-        ss_times = (det['ss_peaks'] / fs) * 1000.0
+        cs_indices = _validated_peak_indices(det.get('cs_peaks', []), len(t), 'CS')
+        ss_indices = _validated_peak_indices(det.get('ss_peaks', []), len(t), 'SS')
+        cs_times = t[cs_indices]
+        ss_times = t[ss_indices]
         self.ax_raw.plot(cs_times, [np.max(vis_signal)] * len(cs_times), 'x', color=colors.get('cs_trace', '#009E73'))
         self.ax_raw.plot(ss_times, [np.min(vis_signal)] * len(ss_times), '|', color=colors.get('ss_trace', '#D55E00'))
 
@@ -4031,9 +3844,19 @@ class DetectionViewerDialog(QtWidgets.QDialog):
         session_names = []
         try:
             if parent is not None and hasattr(parent, 'session_names') and parent.session_names:
-                session_names = list(parent.session_names)
+                session_names = [
+                    name
+                    for name in parent.session_names
+                    if _session_has_complete_detection_results(
+                        parent.loaded_sessions.get(name)
+                    )
+                ]
             elif parent is not None and hasattr(parent, 'loaded_sessions'):
-                session_names = list(parent.loaded_sessions.keys())
+                session_names = [
+                    name
+                    for name, session_data in parent.loaded_sessions.items()
+                    if _session_has_complete_detection_results(session_data)
+                ]
         except Exception:
             session_names = []
         self.combo_session.addItems(session_names)
@@ -4144,7 +3967,7 @@ class DetectionViewerDialog(QtWidgets.QDialog):
             return
         try:
             data = parent.loaded_sessions.get(text, None)
-            if data is None:
+            if not _session_has_complete_detection_results(data):
                 return
             self.data = data
             # repopulate cell list
@@ -4212,7 +4035,9 @@ class DetectionViewerDialog(QtWidgets.QDialog):
             return float(candidates[int(np.argmin(np.abs(np.log(candidates) - np.log(value))))])
 
         parent = self.parent()
-        params = parent.params if parent is not None else {}
+        params = getattr(self, '_active_run_params', None)
+        if not isinstance(params, dict):
+            params = parent.params if parent is not None else {}
         if str(params.get('RAW_SCALE_BAR_UNIT', 'Sigma')) == 'dF/F (%)':
             f0 = float(baseline_value) if baseline_value is not None else np.nan
             if np.isfinite(f0) and abs(f0) > 1e-12 and span > 0:
@@ -4257,14 +4082,20 @@ class DetectionViewerDialog(QtWidgets.QDialog):
                   va='center', ha='left', rotation='vertical', clip_on=False, fontsize=_scale_font(9))
 
     def plot_detection(self):
-        t = self.data['time_ms']
+        t = np.asarray(self.data['time_ms'], dtype=float)
         raw = self.data['raw_data'][:, self.cell_idx]
         fs = float(self.data['fs'])
         res = self.data['results'][self.cell_idx]
 
         parent = self.parent()
         colors = parent.colors if parent is not None else {'raw':'#333333','baseline':'#FFC20A','cs_trace':'#009E73','ss_trace':'#D55E00','cs_thresh':'#56B4E9','ss_thresh':'#CC79A7'}
-        params = parent.params if parent is not None else {}
+        run_context = self.data.get('detection_run_context', {})
+        if not isinstance(run_context, dict):
+            run_context = {}
+        params = run_context.get('params')
+        if not isinstance(params, dict):
+            params = parent.params if parent is not None else {}
+        self._active_run_params = params
 
         # compute window
         center_pct = self.slider_time.value() / 1000.0
@@ -4283,12 +4114,22 @@ class DetectionViewerDialog(QtWidgets.QDialog):
         if self._viewer_mode != desired_mode:
             self._build_axes(two_step_mode)
 
-        # apply frame averaging if requested
-        frames = int(parent.spin_avg_frames.value()) if (parent is not None and hasattr(parent, 'spin_avg_frames')) else 0
-        mode = parent._get_frame_processing_mode() if (parent is not None and hasattr(parent, '_get_frame_processing_mode')) else 'Rolling average'
-        raw_proc = apply_frame_processing(raw, frames=frames, mode=mode)
-
-        baseline_gui = parent.compute_baseline(raw_proc, fs) if (parent is not None and hasattr(parent, 'compute_baseline')) else np.zeros_like(raw_proc)
+        processed_matrix = np.asarray(self.data.get('processed_raw_data', np.array([])))
+        baseline_matrix = np.asarray(self.data.get('baseline_traces', np.array([])))
+        expected_shape = np.asarray(self.data['raw_data']).shape
+        if processed_matrix.shape == expected_shape and baseline_matrix.shape == expected_shape:
+            raw_proc = np.asarray(processed_matrix[:, self.cell_idx], dtype=float)
+            baseline_gui = np.asarray(baseline_matrix[:, self.cell_idx], dtype=float)
+        else:
+            frames = int(run_context.get('avg_frames', 0))
+            mode = str(run_context.get('frame_processing_mode', 'Rolling average'))
+            raw_proc = apply_frame_processing(raw, frames=frames, mode=mode)
+            baseline_params = run_context.get('baseline_params')
+            baseline_gui = parent.compute_baseline(
+                raw_proc,
+                fs,
+                baseline_params=baseline_params,
+            ) if (parent is not None and hasattr(parent, 'compute_baseline')) else np.zeros_like(raw_proc)
         vis_raw = np.asarray(raw_proc, dtype=float)
 
         if not two_step_mode:
@@ -4305,25 +4146,33 @@ class DetectionViewerDialog(QtWidgets.QDialog):
             is_template_mode = ('Template' in det_method)
             cs_plot_trace = res.get('cs_similarity_trace', res.get('cs_trace', np.zeros_like(raw_proc))) if is_template_mode else res.get('cs_trace', np.zeros_like(raw_proc))
             ss_plot_trace = res.get('ss_similarity_trace', res.get('ss_trace', np.zeros_like(raw_proc))) if is_template_mode else res.get('ss_trace', np.zeros_like(raw_proc))
-            self.ax_cs.plot(t[mask], cs_plot_trace[mask], color=colors.get('cs_trace', '#009E73'))
-            self.ax_ss.plot(t[mask], ss_plot_trace[mask], color=colors.get('ss_trace', '#D55E00'))
+            cs_not_run = _result_channel_not_run_message(res, 'CS')
+            ss_not_run = _result_channel_not_run_message(res, 'SS')
+            if cs_not_run is None:
+                self.ax_cs.plot(t[mask], cs_plot_trace[mask], color=colors.get('cs_trace', '#009E73'))
+            else:
+                self.ax_cs.text(0.5, 0.5, cs_not_run, ha='center', va='center', transform=self.ax_cs.transAxes)
+            if ss_not_run is None:
+                self.ax_ss.plot(t[mask], ss_plot_trace[mask], color=colors.get('ss_trace', '#D55E00'))
+            else:
+                self.ax_ss.text(0.5, 0.5, ss_not_run, ha='center', va='center', transform=self.ax_ss.transAxes)
 
             if is_template_mode:
                 cs_thr_line = float(res.get('cs_threshold_used', np.nan))
                 ss_thr_line = float(res.get('ss_threshold_used', np.nan))
-                if np.isfinite(cs_thr_line):
+                if cs_not_run is None and np.isfinite(cs_thr_line):
                     self.ax_cs.axhline(cs_thr_line, color=colors.get('cs_thresh', '#56B4E9'), ls='--')
-                if np.isfinite(ss_thr_line):
+                if ss_not_run is None and np.isfinite(ss_thr_line):
                     self.ax_ss.axhline(ss_thr_line, color=colors.get('ss_thresh', '#CC79A7'), ls='--')
             else:
                 if res.get('local_baseline', False) and 'cs_threshold_trace' in res:
                     self.ax_cs.plot(t[mask], np.asarray(res['cs_threshold_trace'])[mask], color=colors.get('cs_thresh', '#56B4E9'), ls='--')
                 else:
-                    self.ax_cs.axhline(params.get('CS_THRESHOLD_SIGMA', 6.0) * res.get('sigma_cs', 0.0), color=colors.get('cs_thresh', '#56B4E9'), ls='--')
+                    self.ax_cs.axhline(float(res.get('cs_threshold_used', np.nan)), color=colors.get('cs_thresh', '#56B4E9'), ls='--')
                 if res.get('local_baseline', False) and 'ss_threshold_trace' in res:
                     self.ax_ss.plot(t[mask], np.asarray(res['ss_threshold_trace'])[mask], color=colors.get('ss_thresh', '#CC79A7'), ls='--')
                 else:
-                    self.ax_ss.axhline(params.get('SS_THRESHOLD_SIGMA', 2.5) * res.get('sigma_ss', 0.0), color=colors.get('ss_thresh', '#CC79A7'), ls='--')
+                    self.ax_ss.axhline(float(res.get('ss_threshold_used', np.nan)), color=colors.get('ss_thresh', '#CC79A7'), ls='--')
 
             cs_idx = np.asarray(res.get('cs_peaks', []), dtype=int)
             ss_idx = np.asarray(res.get('ss_peaks', []), dtype=int)
@@ -4367,8 +4216,8 @@ class DetectionViewerDialog(QtWidgets.QDialog):
                 cs_half = max(cs_thresh * 1.25, cs_std * 4.0)
                 ss_half = max(ss_thresh * 1.25, ss_std * 5.0)
             else:
-                cs_thresh = abs(params.get('CS_THRESHOLD_SIGMA', 6.0) * res.get('sigma_cs', 1.0))
-                ss_thresh = abs(params.get('SS_THRESHOLD_SIGMA', 2.5) * res.get('sigma_ss', 1.0))
+                cs_thresh = abs(float(res.get('cs_threshold_used', np.nan))) if np.isfinite(res.get('cs_threshold_used', np.nan)) else cs_std
+                ss_thresh = abs(float(res.get('ss_threshold_used', np.nan))) if np.isfinite(res.get('ss_threshold_used', np.nan)) else ss_std
                 cs_half = max(cs_thresh * 1.5, cs_std * 3.0) * factor
                 ss_half = max(ss_thresh * 1.5, ss_std * 3.0) * factor
             if cs_masked.size > 0:
@@ -4443,28 +4292,42 @@ class DetectionViewerDialog(QtWidgets.QDialog):
 
         cs_score = np.asarray(res.get('cs_similarity_trace', np.zeros_like(raw_proc)), dtype=float)
         ss_score = np.asarray(res.get('ss_similarity_trace', np.zeros_like(raw_proc)), dtype=float)
-        self.ax_cs_score.plot(t[mask], cs_score[mask], color=colors.get('cs_trace', '#009E73'))
-        self.ax_ss_score.plot(t[mask], ss_score[mask], color=colors.get('ss_trace', '#D55E00'))
+        cs_not_run = _result_channel_not_run_message(res, 'CS')
+        ss_not_run = _result_channel_not_run_message(res, 'SS')
+        if cs_not_run is None:
+            self.ax_cs_score.plot(t[mask], cs_score[mask], color=colors.get('cs_trace', '#009E73'))
+        else:
+            self.ax_cs_score.text(0.5, 0.5, cs_not_run, ha='center', va='center', transform=self.ax_cs_score.transAxes)
+        if ss_not_run is None:
+            self.ax_ss_score.plot(t[mask], ss_score[mask], color=colors.get('ss_trace', '#D55E00'))
+        else:
+            self.ax_ss_score.text(0.5, 0.5, ss_not_run, ha='center', va='center', transform=self.ax_ss_score.transAxes)
         cs_thr_line = float(res.get('cs_threshold_used', np.nan))
         ss_thr_line = float(res.get('ss_threshold_used', np.nan))
-        if np.isfinite(cs_thr_line):
+        if cs_not_run is None and np.isfinite(cs_thr_line):
             self.ax_cs_score.axhline(cs_thr_line, color=colors.get('cs_thresh', '#56B4E9'), ls='--')
-        if np.isfinite(ss_thr_line):
+        if ss_not_run is None and np.isfinite(ss_thr_line):
             self.ax_ss_score.axhline(ss_thr_line, color=colors.get('ss_thresh', '#CC79A7'), ls='--')
 
         cs_simple = np.asarray(res.get('cs_simple_trace', np.zeros_like(raw_proc)), dtype=float)
         ss_simple = np.asarray(res.get('ss_simple_trace', np.zeros_like(raw_proc)), dtype=float)
-        self.ax_cs_simple.plot(t[mask], cs_simple[mask], color=colors.get('cs_trace', '#009E73'))
-        self.ax_ss_simple.plot(t[mask], ss_simple[mask], color=colors.get('ss_trace', '#D55E00'))
+        if cs_not_run is None:
+            self.ax_cs_simple.plot(t[mask], cs_simple[mask], color=colors.get('cs_trace', '#009E73'))
+        else:
+            self.ax_cs_simple.text(0.5, 0.5, cs_not_run, ha='center', va='center', transform=self.ax_cs_simple.transAxes)
+        if ss_not_run is None:
+            self.ax_ss_simple.plot(t[mask], ss_simple[mask], color=colors.get('ss_trace', '#D55E00'))
+        else:
+            self.ax_ss_simple.text(0.5, 0.5, ss_not_run, ha='center', va='center', transform=self.ax_ss_simple.transAxes)
         cs_simple_thr = float(res.get('cs_simple_threshold_used', np.nan))
         ss_simple_thr = float(res.get('ss_simple_threshold_used', np.nan))
-        if res.get('simple_local_baseline', False) and 'cs_simple_threshold_trace' in res:
+        if cs_not_run is None and res.get('simple_local_baseline', False) and 'cs_simple_threshold_trace' in res:
             self.ax_cs_simple.plot(t[mask], np.asarray(res['cs_simple_threshold_trace'])[mask], color=colors.get('cs_thresh', '#56B4E9'), ls='--')
-        elif np.isfinite(cs_simple_thr):
+        elif cs_not_run is None and np.isfinite(cs_simple_thr):
             self.ax_cs_simple.axhline(cs_simple_thr, color=colors.get('cs_thresh', '#56B4E9'), ls='--')
-        if res.get('simple_local_baseline', False) and 'ss_simple_threshold_trace' in res:
+        if ss_not_run is None and res.get('simple_local_baseline', False) and 'ss_simple_threshold_trace' in res:
             self.ax_ss_simple.plot(t[mask], np.asarray(res['ss_simple_threshold_trace'])[mask], color=colors.get('ss_thresh', '#CC79A7'), ls='--')
-        elif np.isfinite(ss_simple_thr):
+        elif ss_not_run is None and np.isfinite(ss_simple_thr):
             self.ax_ss_simple.axhline(ss_simple_thr, color=colors.get('ss_thresh', '#CC79A7'), ls='--')
 
         self.ax_raw_spikes.plot(t[mask], vis_raw[mask], color=colors.get('raw', '#333333'), lw=_get_linewidth(1))
@@ -4614,19 +4477,41 @@ class DetectionViewerDialog(QtWidgets.QDialog):
             return np.array([])
         return np.asarray(waves, dtype=float)
 
-    def _preprocess_for_template_export(self, raw, fs):
+    def _preprocess_for_template_export(self, raw, fs, cell_idx=None):
         parent = self.parent()
+        if (
+            parent is not None
+            and cell_idx is not None
+            and hasattr(parent, '_get_waveform_source_trace_for_stats')
+        ):
+            run_trace = parent._get_waveform_source_trace_for_stats(
+                self.data,
+                int(cell_idx),
+            )
+            if run_trace is not None:
+                return np.asarray(run_trace, dtype=float)
+
+        run_context = self.data.get('detection_run_context', {})
+        if not isinstance(run_context, dict):
+            run_context = {}
+        run_params = run_context.get('params')
+        if not isinstance(run_params, dict):
+            run_params = parent.params if parent is not None else {}
         sig = np.asarray(raw, dtype=float)
-        frames = int(parent.spin_avg_frames.value()) if (parent is not None and hasattr(parent, 'spin_avg_frames')) else 0
-        mode = parent._get_frame_processing_mode() if (parent is not None and hasattr(parent, '_get_frame_processing_mode')) else 'Rolling average'
+        frames = int(run_context.get('avg_frames', 0))
+        mode = str(run_context.get('frame_processing_mode', 'Rolling average'))
         sig = apply_frame_processing(sig, frames=frames, mode=mode)
         try:
-            baseline = parent.compute_baseline(sig, fs) if (parent is not None and hasattr(parent, 'compute_baseline')) else np.zeros_like(sig)
+            baseline = parent.compute_baseline(
+                sig,
+                fs,
+                baseline_params=run_context.get('baseline_params'),
+            ) if (parent is not None and hasattr(parent, 'compute_baseline')) else np.zeros_like(sig)
         except Exception:
             baseline = np.zeros_like(sig)
         sig = sig - baseline
         try:
-            if parent is not None and bool(parent.params.get('NEGATIVE_GOING', True)):
+            if bool(run_params.get('NEGATIVE_GOING', True)):
                 sig = -sig
         except Exception:
             pass
@@ -4706,7 +4591,7 @@ class DetectionViewerDialog(QtWidgets.QDialog):
                 if res is None:
                     continue
                 raw_cell = self.data['raw_data'][:, ci]
-                src = self._preprocess_for_template_export(raw_cell, fs)
+                src = self._preprocess_for_template_export(raw_cell, fs, cell_idx=ci)
                 cs_src = src
                 ss_src = src
                 cs_w = self._extract_waveforms(cs_src, res.get('cs_peaks', None), cs_half)
@@ -4906,9 +4791,19 @@ class StatsViewerDialog(QtWidgets.QDialog):
         sess_names = []
         try:
             if parent_win is not None and hasattr(parent_win, 'session_names'):
-                sess_names = list(parent_win.session_names)
+                sess_names = [
+                    name
+                    for name in parent_win.session_names
+                    if _session_has_complete_detection_results(
+                        parent_win.loaded_sessions.get(name)
+                    )
+                ]
             else:
-                sess_names = list(parent_win.loaded_sessions.keys()) if parent_win is not None else []
+                sess_names = [
+                    name
+                    for name, session_data in parent_win.loaded_sessions.items()
+                    if _session_has_complete_detection_results(session_data)
+                ] if parent_win is not None else []
         except Exception:
             sess_names = []
         self.combo_session.addItem('All')
@@ -4977,7 +4872,7 @@ class StatsViewerDialog(QtWidgets.QDialog):
                     if parent_win is not None and hasattr(parent_win, 'session_names'):
                         for s in parent_win.session_names:
                             sdata = parent_win.loaded_sessions.get(s, None)
-                            if sdata is None:
+                            if not _session_has_complete_detection_results(sdata):
                                 continue
                             for n in sdata.get('cell_names', []):
                                 if n not in names:
@@ -4989,7 +4884,7 @@ class StatsViewerDialog(QtWidgets.QDialog):
             else:
                 try:
                     sdata = parent_win.loaded_sessions.get(sel, None) if parent_win is not None else None
-                    if sdata is not None:
+                    if _session_has_complete_detection_results(sdata):
                         for n in sdata.get('cell_names', []):
                             self.combo_cell.addItem(n)
                 except Exception:
@@ -5040,7 +4935,7 @@ class StatsViewerDialog(QtWidgets.QDialog):
                 sessions_iter = []
             for sname in sessions_iter:
                 sdata = parent_win.loaded_sessions.get(sname, None) if parent_win is not None else None
-                if sdata is None:
+                if not _session_has_complete_detection_results(sdata):
                     continue
                 # If a specific cell name requested, try to find its index in this session
                 if sel_cell != 'All':
@@ -5058,7 +4953,7 @@ class StatsViewerDialog(QtWidgets.QDialog):
         else:
             # single session selected
             sdata = parent_win.loaded_sessions.get(sel_session, None) if parent_win is not None else None
-            if sdata is not None:
+            if _session_has_complete_detection_results(sdata):
                 if sel_cell != 'All':
                     try:
                         idx = sdata.get('cell_names', []).index(sel_cell)
@@ -5073,6 +4968,10 @@ class StatsViewerDialog(QtWidgets.QDialog):
         # Now compute stats across collected items
         all_stats = {'CS': {'waves': [], 'snr': [], 'fwhm': [], 'inst_rate': []}, 'SS': {'waves': [], 'snr': [], 'fwhm': [], 'inst_rate': []}}
         rates = {'CS': [], 'SS': []}
+        channel_run_counts = {
+            'CS': {'attempted': 0, 'not_attempted': 0},
+            'SS': {'attempted': 0, 'not_attempted': 0},
+        }
         for res, sdata, cell_idx in items:
             if res is None or sdata is None:
                 continue
@@ -5091,6 +4990,10 @@ class StatsViewerDialog(QtWidgets.QDialog):
                 trace_for_waveforms = None
 
             for spike_type in ['CS', 'SS']:
+                if not _result_channel_attempted(res, spike_type):
+                    channel_run_counts[spike_type]['not_attempted'] += 1
+                    continue
+                channel_run_counts[spike_type]['attempted'] += 1
                 try:
                     window_ms_type = _stats_window_ms(spike_type)
                     half_win = int((window_ms_type / 2.0) * fs / 1000.0)
@@ -5101,13 +5004,13 @@ class StatsViewerDialog(QtWidgets.QDialog):
                     try:
                         chosen_for_rate = _select_event_bank(peaks, max_per_cell=None)
                         if chosen_for_rate is not None and len(chosen_for_rate) >= 2:
-                            isi_ms = np.diff(np.sort(np.asarray(chosen_for_rate, dtype=float))) * (1000.0 / float(fs))
-                            isi_ms = isi_ms[np.isfinite(isi_ms)]
-                            if isi_ms.size > 0:
-                                inst_rate = 1000.0 / isi_ms[isi_ms > 0]
-                                inst_rate = inst_rate[np.isfinite(inst_rate)]
-                                if inst_rate.size > 0:
-                                    all_stats[spike_type]['inst_rate'].extend(list(inst_rate))
+                            inst_rate = _instantaneous_rates_hz(
+                                chosen_for_rate,
+                                sdata.get('time_ms', []),
+                                spike_type,
+                            )
+                            if inst_rate.size > 0:
+                                all_stats[spike_type]['inst_rate'].extend(list(inst_rate))
                     except Exception:
                         pass
                     # compute SNRs
@@ -5199,6 +5102,11 @@ class StatsViewerDialog(QtWidgets.QDialog):
             snr = stats['snr']
             fwhm = stats['fwhm']
             inst_rate = stats['inst_rate']
+            channel_was_attempted = channel_run_counts[spike_type]['attempted'] > 0
+            if channel_was_attempted:
+                no_data_label = 'No data'
+            else:
+                no_data_label = f'{spike_type} not run\n(template missing)'
             # Try common color keys in parent/colors for robustness: prefer *_trace, then short name
             if spike_type == 'CS':
                 color = _pick_color(colors, ['cs_trace', 'cs'], '#009E73')
@@ -5256,6 +5164,8 @@ class StatsViewerDialog(QtWidgets.QDialog):
                 except Exception:
                     pass
             ax1.axhline(0.0, color='0.5', lw=_get_linewidth(0.8), alpha=0.6, zorder=1)
+            if not channel_was_attempted:
+                ax1.text(0.5, 0.5, no_data_label, ha='center', va='center', transform=ax1.transAxes)
             ax1.set_title(f"{spike_type} Waveforms")
             ax1.set_xlabel('ms')
             try:
@@ -5289,7 +5199,7 @@ class StatsViewerDialog(QtWidgets.QDialog):
             except Exception:
                 pass
             if len(fwhm) == 0:
-                ax2.text(0.5, 0.5, 'No data', ha='center')
+                ax2.text(0.5, 0.5, no_data_label, ha='center', va='center')
 
             ax3 = self.fig.add_subplot(gs[row, 2])
             if len(snr) > 0:
@@ -5320,7 +5230,7 @@ class StatsViewerDialog(QtWidgets.QDialog):
             except Exception:
                 pass
             if len(snr) == 0:
-                ax3.text(0.5, 0.5, 'No data', ha='center')
+                ax3.text(0.5, 0.5, no_data_label, ha='center', va='center')
 
             ax4 = self.fig.add_subplot(gs[row, 3])
             if len(inst_rate) > 0:
@@ -5351,21 +5261,28 @@ class StatsViewerDialog(QtWidgets.QDialog):
             except Exception:
                 pass
             if len(inst_rate) == 0:
-                ax4.text(0.5, 0.5, 'No data', ha='center')
+                ax4.text(0.5, 0.5, no_data_label, ha='center', va='center')
 
             # right-side text summary
             ax_txt = self.fig.add_subplot(gs[row, 4])
             ax_txt.axis('off')
             txt_lines = []
-            txt_lines.append(f"Rate: {cs_r_mean:.2f}±{cs_r_std:.2f} Hz" if spike_type == 'CS' else f"Rate: {ss_r_mean:.2f}±{ss_r_std:.2f} Hz")
-            if spike_type == 'CS':
-                txt_lines.append(f"FWHM: {cs_fwhm_mean:.2f}±{cs_fwhm_std:.2f} ms (n={cs_fwhm_n})")
-                txt_lines.append(f"SNR: {cs_snr_mean:.2f}±{cs_snr_std:.2f} (n={cs_snr_n})")
-                txt_lines.append(f"Inst rate: {cs_inst_mean:.2f}±{cs_inst_std:.2f} Hz (n={cs_inst_n})")
+            if not channel_was_attempted:
+                txt_lines.append('Rate: N/A')
+                txt_lines.append('Not run: template missing')
             else:
-                txt_lines.append(f"FWHM: {ss_fwhm_mean:.2f}±{ss_fwhm_std:.2f} ms (n={ss_fwhm_n})")
-                txt_lines.append(f"SNR: {ss_snr_mean:.2f}±{ss_snr_std:.2f} (n={ss_snr_n})")
-                txt_lines.append(f"Inst rate: {ss_inst_mean:.2f}±{ss_inst_std:.2f} Hz (n={ss_inst_n})")
+                txt_lines.append(f"Rate: {cs_r_mean:.2f}±{cs_r_std:.2f} Hz" if spike_type == 'CS' else f"Rate: {ss_r_mean:.2f}±{ss_r_std:.2f} Hz")
+                if spike_type == 'CS':
+                    txt_lines.append(f"FWHM: {cs_fwhm_mean:.2f}±{cs_fwhm_std:.2f} ms (n={cs_fwhm_n})")
+                    txt_lines.append(f"SNR: {cs_snr_mean:.2f}±{cs_snr_std:.2f} (n={cs_snr_n})")
+                    txt_lines.append(f"Inst rate: {cs_inst_mean:.2f}±{cs_inst_std:.2f} Hz (n={cs_inst_n})")
+                else:
+                    txt_lines.append(f"FWHM: {ss_fwhm_mean:.2f}±{ss_fwhm_std:.2f} ms (n={ss_fwhm_n})")
+                    txt_lines.append(f"SNR: {ss_snr_mean:.2f}±{ss_snr_std:.2f} (n={ss_snr_n})")
+                    txt_lines.append(f"Inst rate: {ss_inst_mean:.2f}±{ss_inst_std:.2f} Hz (n={ss_inst_n})")
+                not_attempted = channel_run_counts[spike_type]['not_attempted']
+                if not_attempted > 0:
+                    txt_lines.append(f'Excluded not-run cells: {not_attempted}')
             ax_txt.text(0.02, 0.5, '\n'.join(txt_lines), va='center', ha='left', fontsize=10)
 
         self.canvas.draw()
@@ -5418,7 +5335,7 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow('CS min dist (ms):', self.spin_cs_mind)
         form.addRow('CS min FWHM (ms):', self.spin_cs_min_fwhm)
         form.addRow('SS min dist (ms):', self.spin_ss_mind)
-        form.addRow('SS blank after CS (ms):', self.spin_ss_blank)
+        form.addRow('SS blank centered on CS (ms):', self.spin_ss_blank)
         form.addRow('Initial blank (ms):', self.spin_initial_blank)
         form.addRow('Template CS window (ms):', self.spin_tpl_cs_window)
         form.addRow('Template SS window (ms):', self.spin_tpl_ss_window)
